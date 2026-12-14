@@ -1232,51 +1232,6 @@ impl EscrowContract {
         index_push(&env, &sender, 0, delivery_id);
         index_push(&env, &recipient, 1, delivery_id);
         index_push(&env, &driver, 2, delivery_id);
-        /* Legacy indexes retained for pre-mainnet compatibility.
-        let sender_key = DataKey::EscrowsBySender(sender.clone());
-        let mut sender_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&sender_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        sender_escrows.push_back(delivery_id);
-        env.storage().persistent().set(&sender_key, &sender_escrows);
-        env.storage().persistent().extend_ttl(
-            &sender_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        let recipient_key = DataKey::EscrowsByRecipient(recipient.clone());
-        let mut recipient_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&recipient_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        recipient_escrows.push_back(delivery_id);
-        env.storage()
-            .persistent()
-            .set(&recipient_key, &recipient_escrows);
-        env.storage().persistent().extend_ttl(
-            &recipient_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        let driver_key = DataKey::EscrowsByDriver(driver.clone());
-        let mut driver_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&driver_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        driver_escrows.push_back(delivery_id);
-        env.storage().persistent().set(&driver_key, &driver_escrows);
-        env.storage().persistent().extend_ttl(
-            &driver_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-        */
 
         let token_for_tracking = record_token_clone.clone();
         let total_locked_key = DataKey::TotalLocked(token_for_tracking.clone());

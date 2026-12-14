@@ -1283,25 +1283,6 @@ impl EscrowContract {
             panic_with_error!(&env, EscrowError::InvalidToken);
         }
 
-        /* Legacy index batching (replaced by bounded pages).
-        let sender_key = DataKey::EscrowsBySender(sender.clone());
-        let mut sender_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&sender_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-
-        let recipient_key = DataKey::EscrowsByRecipient(recipient.clone());
-        let mut recipient_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&recipient_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-
-        let mut driver_indexes: soroban_sdk::Map<DataKey, soroban_sdk::Vec<u64>> =
-            soroban_sdk::Map::new(&env);
-        */
-
         let mut count = 0u32;
         let mut batch_total: i128 = 0;
         for i in 0..escrow_list.len() {
@@ -1383,29 +1364,9 @@ impl EscrowContract {
                         ttl::LEDGER_TTL_EXTEND_TO,
                     );
                 }
-                /*
-                sender_escrows.push_back(delivery_id);
-                recipient_escrows.push_back(delivery_id);
-                */
                 index_push(&env, &sender, 0, delivery_id);
                 index_push(&env, &recipient, 1, delivery_id);
                 index_push(&env, &driver, 2, delivery_id);
-
-                /* Legacy driver index.
-                let driver_key = DataKey::EscrowsByDriver(driver.clone());
-                if !driver_indexes.contains_key(driver_key.clone()) {
-                    let existing: soroban_sdk::Vec<u64> = env
-                        .storage()
-                        .persistent()
-                        .get(&driver_key)
-                        .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-                    driver_indexes.set(driver_key.clone(), existing);
-                }
-                if let Some(mut driver_escrows_vec) = driver_indexes.get(driver_key.clone()) {
-                    driver_escrows_vec.push_back(delivery_id);
-                    driver_indexes.set(driver_key, driver_escrows_vec);
-                }
-                */
 
                 env.events().publish(
                     (events::escrow_funded(&env),),
@@ -1419,35 +1380,6 @@ impl EscrowContract {
                 count += 1;
             }
         }
-
-        /* Legacy index flush.
-        env.storage().persistent().set(&sender_key, &sender_escrows);
-        env.storage().persistent().extend_ttl(
-            &sender_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        env.storage()
-            .persistent()
-            .set(&recipient_key, &recipient_escrows);
-        env.storage().persistent().extend_ttl(
-            &recipient_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        for (driver_key, driver_escrows_vec) in driver_indexes.iter() {
-            env.storage()
-                .persistent()
-                .set(&driver_key, &driver_escrows_vec);
-            env.storage().persistent().extend_ttl(
-                &driver_key,
-                ttl::LEDGER_TTL_THRESHOLD,
-                ttl::LEDGER_TTL_EXTEND_TO,
-            );
-        }
-        */
 
         // Maintain the TotalLocked fund-accounting invariant (Issue #188):
         // batch-created escrows must count toward TotalLocked exactly like

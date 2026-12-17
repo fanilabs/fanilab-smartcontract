@@ -56,3 +56,28 @@ When a new method is exposed by a contract, the parity test will automatically
 pick it up from the extracted contract spec. If the SDK encoder for that method
 does not match the spec (argument count, order, or ScVal types), the test will
 fail with a message identifying the mismatched method and argument.
+
+## End-to-end testing on a local network
+
+The in-process `Env` fixtures used by the contract tests are fast and
+deterministic, but they do not exercise RPC, transaction submission, or the
+deployed application configuration. For end-to-end testing, run the contracts
+against a local Stellar network instead of a public testnet.
+
+The local-network walkthrough in [DEPLOYMENT.md](./DEPLOYMENT.md) covers the
+full setup:
+
+- **Prerequisites** — the exact tool versions and local network environment
+  required.
+- **Local RPC and network configuration** — starting a local RPC endpoint and
+  pointing the SDK and scripts at it.
+- **Token and account setup** — creating funded test identities and a test
+  token.
+- **Deployment** — deploying and initializing the contracts against the local
+  network, plus a minimal verified invocation.
+- **Teardown and state reset** — resetting local state without touching public
+  network manifests.
+
+Use the in-process `Env` fixtures for unit and contract-level tests, and the
+local-network walkthrough when you need to verify RPC, deployment, and
+application configuration end to end.

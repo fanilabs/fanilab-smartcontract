@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Spanish (es)
+- [MONITORING.md](es/MONITORING.md) - Monitoreo y Observabilidad
+- [PERFORMANCE.md](es/PERFORMANCE.md) - Guía de Optimización del Rendimiento
+- [SDK_DEPENDENCY_POLICY.md](es/SDK_DEPENDENCY_POLICY.md) - Política de Dependencias del SDK de TypeScript
+- [TESTING.md](es/TESTING.md) - Pruebas
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -32,8 +39,13 @@ docs/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── es/
+    ├── MONITORING.md              # Spanish translation
+    ├── PERFORMANCE.md             # Spanish translation
+    ├── SDK_DEPENDENCY_POLICY.md   # Spanish translation
+    └── TESTING.md                 # Spanish translation
 ```
 
 ## Contributing Translations
@@ -69,7 +81,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
-| Spanish  | ❌     | ❌           | ❌         | Needed |
+| Spanish  | ❌     | ❌           | ✅         | In Progress |
 | Arabic   | ❌     | ❌           | ❌         | Needed |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
@@ -80,6 +92,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Spanish**: [Leer en Español](es/MONITORING.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

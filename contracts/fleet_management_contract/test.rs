@@ -2246,3 +2246,191 @@ fn test_accept_invite_unrestricted_without_identity_contract() {
         Some(DriverFleetStatus::Active)
     );
 }
+
+// ── Issue #835 tests — submitted co-signer bound ─────────────────────────────
+
+/// Build a co-signer vector of `len` entries, cycling through `pool` so the
+/// vector can be made arbitrarily long without allocating many addresses.
+fn co_signers_of_len(
+    env: &Env,
+    pool: &[Address],
+    len: u32,
+) -> soroban_sdk::Vec<Address> {
+    let mut co_signers = soroban_sdk::Vec::new(env);
+    for i in 0..len {
+        co_signers.push_back(pool[(i as usize) % pool.len()].clone());
+    }
+    co_signers
+}
+
+/// A submitted co-signer list exactly at the bound is accepted and satisfies
+/// the threshold.
+#[test]
+fn test_co_signers_at_bound_is_accepted() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let pool = [signer2.clone()];
+    let co_signers = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST);
+    assert_eq!(co_signers.len(), MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+    assert_eq!(
+        client
+            .get_pending_treasury_update(&fleet_id)
+            .unwrap()
+            .treasury,
+        new_treasury
+    );
+}
+
+/// A submitted co-signer list one entry over the bound is rejected with the
+/// clear invalid-input error, before any authorization work is performed.
+#[test]
+fn test_co_signers_over_bound_is_rejected() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let pool = [signer2.clone()];
+    let co_signers = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST + 1);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration for oversized co-signer list"),
+    }
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+
+    // The bound is enforced before authorization: an unauthorized caller
+    // submitting an oversized list still gets the invalid-input error rather
+    // than Unauthorized.
+    let attacker = Address::generate(&env);
+    let result = client.try_update_fleet_treasury(&attacker, &fleet_id, &new_treasury, &co_signers);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration before authorization"),
+    }
+}
+
+/// Duplicate addresses in the submitted co-signer list are counted only once,
+/// so a list padded with repeats cannot satisfy a higher threshold.
+#[test]
+fn test_co_signers_duplicates_counted_once() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    signers.push_back(signer3.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &3u32, &no_co_signers(&env));
+
+    // `signer2` repeated many times still only counts as one co-signer.
+    let pool = [signer2.clone()];
+    let duplicates = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &duplicates);
+    assert!(result.is_err());
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+
+    // Supplying the distinct third signer meets the threshold of 3.
+    let mut valid = soroban_sdk::Vec::new(&env);
+    valid.push_back(signer2.clone());
+    valid.push_back(signer3.clone());
+    client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &valid);
+    assert_eq!(
+        client
+            .get_pending_treasury_update(&fleet_id)
+            .unwrap()
+            .treasury,
+        new_treasury
+    );
+}
+
+/// Nonmember addresses in the submitted co-signer list contribute nothing to
+/// the threshold count.
+#[test]
+fn test_co_signers_nonmembers_contribute_nothing() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let mut outsiders = std::vec::Vec::new();
+    for _ in 0..4 {
+        outsiders.push(Address::generate(&env));
+    }
+    let nonmembers = co_signers_of_len(&env, &outsiders, MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &nonmembers);
+    assert!(result.is_err());
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+}
+
+/// Every valid configured quorum up to `MAX_SIGNERS_PER_FLEET` remains
+/// representable and can be satisfied by a submitted co-signer list within the
+/// bound.
+#[test]
+fn test_every_valid_quorum_up_to_max_signers_is_representable() {
+    let (env, client, _admin) = setup_test();
+
+    for threshold in 1..=MAX_SIGNERS_PER_FLEET {
+        let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+        let mut signers = soroban_sdk::Vec::new(&env);
+        signers.push_back(owner.clone());
+        while signers.len() < MAX_SIGNERS_PER_FLEET {
+            signers.push_back(Address::generate(&env));
+        }
+        client.configure_signers(
+            &owner,
+            &fleet_id,
+            &signers,
+            &threshold,
+            &no_co_signers(&env),
+        );
+
+        // The primary caller counts as one signer; supply the remaining
+        // `threshold - 1` distinct co-signers.
+        let mut co_signers = soroban_sdk::Vec::new(&env);
+        for i in 1..threshold {
+            co_signers.push_back(signers.get(i).unwrap());
+        }
+        assert!(co_signers.len() <= MAX_CO_SIGNERS_PER_REQUEST);
+
+        let new_treasury = Address::generate(&env);
+        client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+        assert_eq!(
+            client
+                .get_pending_treasury_update(&fleet_id)
+                .unwrap()
+                .treasury,
+            new_treasury
+        );
+    }
+}

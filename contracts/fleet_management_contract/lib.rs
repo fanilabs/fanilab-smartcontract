@@ -32,6 +32,16 @@ pub const MAX_ROSTER_PAGE_SIZE: u32 = 100;
 /// leaving ample room for realistic multisig setups.
 pub const MAX_SIGNERS_PER_FLEET: u32 = 20;
 
+/// Maximum number of co-signers a caller may submit to a signer-gated call
+/// (Issue #835).
+///
+/// `require_signer_threshold` iterates the submitted `co_signers` vector, so
+/// an unbounded argument would let a caller force arbitrary amounts of work
+/// (and authorization requests) with duplicates or nonmember addresses. The
+/// bound is at least `MAX_SIGNERS_PER_FLEET` so every valid configured quorum
+/// remains representable.
+pub const MAX_CO_SIGNERS: u32 = MAX_SIGNERS_PER_FLEET;
+
 /// Minimum delay between proposing a fleet treasury change and it becoming
 /// eligible for confirmation, giving active drivers advance notice before
 /// their future payouts are redirected (Issue #70).
@@ -107,6 +117,13 @@ fn require_signer_threshold(
     caller: &Address,
     co_signers: &soroban_sdk::Vec<Address>,
 ) {
+    // Issue #835: bound the submitted co-signer list before iterating it or
+    // requesting any authorization, so duplicates and nonmember addresses
+    // cannot drive unbounded work.
+    if co_signers.len() > MAX_CO_SIGNERS {
+        panic_with_error!(env, FleetError::InvalidConfiguration);
+    }
+
     let mut counted: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
     let mut authorized_signer_count = 0u32;
 

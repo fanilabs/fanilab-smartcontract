@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Spanish (es)
+- [UPGRADE_GUIDE.md](es/UPGRADE_GUIDE.md) - Guía de Actualización de Contratos
+- [architecture/event-system.md](es/architecture/event-system.md) - Sistema de Eventos Centralizado de FaniLab
+- [architecture/smart-contract-architecture.md](es/architecture/smart-contract-architecture.md) - Arquitectura de Contratos Inteligentes de FaniLab
+- [contract-design/escrow-design.md](es/contract-design/escrow-design.md) - Diseño del Contrato de Depósito en Garantía
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -32,8 +39,15 @@ docs/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── es/
+    ├── UPGRADE_GUIDE.md  # Spanish translation
+    ├── architecture/
+    │   ├── event-system.md
+    │   └── smart-contract-architecture.md
+    └── contract-design/
+        └── escrow-design.md
 ```
 
 ## Contributing Translations
@@ -69,7 +83,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
-| Spanish  | ❌     | ❌           | ❌         | Needed |
+| Spanish  | ❌     | ❌           | ✅         | In Progress |
 | Arabic   | ❌     | ❌           | ❌         | Needed |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
@@ -80,6 +94,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Spanish**: [Leer en Español](es/UPGRADE_GUIDE.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

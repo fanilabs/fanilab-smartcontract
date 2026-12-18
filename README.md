@@ -435,3 +435,6 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-953 -->
 - #953: SDK: Provide a serialized driver_removed event compatibility fixture
+
+<!-- handsoff-issue-955 -->
+- #955: SDK: Provide a serialized fleet_deactivated event compatibility fixture

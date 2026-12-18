@@ -5285,6 +5285,93 @@ fn test_refund_escrow_event_carries_correct_fields() {
     );
 }
 
+// ── Issue #943: escrow_refunded SDK event compatibility fixture ─────────────
+//
+// Exercises the real `refund_escrow` emission path with deterministic inputs
+// and prints the emitted event's topics/data as base64 Stellar XDR, to be
+// captured into `sdk/typescript/fixtures/events/escrow_refunded.json`. See
+// that fixture directory's README for the full regeneration procedure; in
+// short:
+//   cargo test -p escrow_contract --lib fixture_escrow_refunded_event_xdr -- --nocapture
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #943 — `refund_escrow` emits `escrow_refunded` as
+/// `shared_types::EscrowRefundedEvent { delivery_id, sender, amount }`.
+/// Deterministic inputs: a sender-initiated refund of a freshly created,
+/// still-`Locked` escrow (the simplest real path into this event, and the
+/// one `test_refund_escrow_by_sender_full_amount_no_fee` already exercises).
+#[test]
+fn fixture_escrow_refunded_event_xdr() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    const AMOUNT: i128 = 800;
+    const DELIVERY_ID: u64 = 703;
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, AMOUNT);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+    client.refund_escrow(&sender, &DELIVERY_ID);
+
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Refunded
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "escrow_refunded"));
+    let decoded: shared_types::EscrowRefundedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, DELIVERY_ID);
+    assert_eq!(decoded.sender, sender);
+    assert_eq!(decoded.amount, AMOUNT);
+
+    print_event_fixture_xdr(&env, "escrow_refunded.json");
+}
+
 /// `release_escrow` and `release_holdback_escrow` must produce the same
 /// on-chain outcome for the same escrow data, confirming their
 /// `EscrowReleasedEvent` payloads are structurally equivalent.

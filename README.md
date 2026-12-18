@@ -432,3 +432,6 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-958 -->
 - #958: SDK: Provide a serialized fleet_treasury_force_updated event compatibility fixture
+
+<!-- handsoff-issue-960 -->
+- #960: SDK: Provide a serialized evidence_added event compatibility fixture

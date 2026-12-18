@@ -1,5 +1,23 @@
 import { DriverFleetStatus, FleetProfile, PendingTreasuryChange } from './common.types';
 
+/**
+ * Contract-specific error codes raised by
+ * `fleet_management_contract::FleetError`. Distinct from the shared
+ * `FaniLabError` codes in `common.types.ts`.
+ */
+export const FleetErrorCodes = {
+  FleetNotFound: 4,
+  DriverAlreadyInvited: 5,
+  InviteNotFound: 6,
+  DriverAlreadyActive: 7,
+  NoPendingTreasuryChange: 8,
+  FleetInactive: 10,
+  InvalidConfiguration: 11,
+  InternalStorageError: 12,
+  DriverNotRegistered: 13,
+  RosterFull: 14,
+} as const;
+
 export interface RegisterFleetParams {
   owner: string;
   treasury: string;
@@ -20,6 +38,11 @@ export interface FleetIdParams {
 }
 
 export interface DeactivateFleetParams {
+  caller: string;
+  fleetId: bigint;
+}
+
+export interface ReactivateFleetParams {
   caller: string;
   fleetId: bigint;
 }
@@ -82,6 +105,19 @@ export interface ConfigureSignersParams {
   fleetId: bigint;
   signers: string[];
   threshold: number;
+  coSigners?: string[];
 }
 
 export { DriverFleetStatus, FleetProfile, PendingTreasuryChange };
+
+export interface GetFleetRosterParams {
+  fleetId: bigint;
+  /** Roster index to start reading from. Defaults to 0. */
+  offset?: number;
+  /**
+   * Maximum number of drivers to return. Defaults to
+   * {@link DEFAULT_ROSTER_PAGE_SIZE} and is clamped by the contract to
+   * {@link MAX_ROSTER_PAGE_SIZE}.
+   */
+  limit?: number;
+}

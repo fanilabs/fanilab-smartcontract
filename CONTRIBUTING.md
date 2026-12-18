@@ -1,156 +1,89 @@
-# Contributing to FaniLab-SmartContract
+# Contributing
 
-Thank you for your interest in contributing to **FaniLab-SmartContract**! We welcome contributions from the community to help build a trustless, Blockchain-Powered Logistics & Escrow Delivery Platform on the Stellar network. Whether you are fixing bugs, proposing new features, or optimizing gas usage, your help is incredibly valuable.
+Thanks for your interest in improving this project. This document covers how to
+report problems, propose changes, and get your work merged.
 
-## Getting Started
+## Reporting security vulnerabilities
 
-1.  **Fork the repository** on GitHub.
-2.  **Clone your fork** locally:
-    ```bash
-    git clone https://github.com/your-username/FaniLab-SmartContract.git
-    cd FaniLab-SmartContract
-    ```
-3.  **Create a branch** for your feature or bug fix:
-    ```bash
-    git checkout -b feature/my-new-feature
-    ```
+**Please do not open public issues for security vulnerabilities.**
 
-## Development Workflow
+This project uses [GitHub private security advisories](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
+as the sole supported channel for security reports:
 
-The FaniLab Smart Contract repository is structured as a **Cargo Workspace**. This means multiple smart contracts live in the same repository and share dependencies. 
+1. Go to the repository's **Security** tab.
+2. Click **Report a vulnerability** to open a private advisory.
+3. Fill in the affected versions and any reproduction details you can share.
 
-The workspace consists of seven crates located in the `contracts/` directory:
+GitHub private advisories are the only supported reporting channel; there is no
+separate email or chat address for security reports. If you are unsure whether
+something is a vulnerability, report it privately anyway and we will triage it.
 
-*   **`shared_types/`**: The most critical crate. It acts as the common language between all contracts. It contains shared structs (e.g., `DeliveryDetails`), enums (e.g., `DeliveryStatus`), custom errors, and event definitions. *If a data structure needs to be passed between contracts, it MUST be defined here.*
-*   **`escrow_contract/`**: Handles the locking, releasing, and refunding of funds based on delivery states. Manages platform fees and settlement contract integration.
-*   **`delivery_contract/`**: Manages the logistics metadata, driver assignments, and delivery confirmation logic. Coordinates with `escrow_contract` for payment state changes.
-*   **`dispute_resolution_contract/`**: Manages dispute lifecycle — opening disputes, collecting evidence, and resolving outcomes (refund, pay driver, or split). Calls back into `escrow_contract` and `identity_reputation_contract` on resolution.
-*   **`fleet_management_contract/`**: Handles fleet registration, driver invite/acceptance flows, fleet treasury routing, and fleet membership lifecycle.
-*   **`identity_reputation_contract/`**: Maintains driver profiles, reputation scores, and tier classifications (Bronze/Silver/Gold). Called by other contracts to update or query driver standing.
-*   **`settlement_contract/`**: Provides a token-swap settlement path for cross-currency payouts. Integrated with `escrow_contract`'s release flow.
+### What to expect
 
-### Prerequisites
+- **Acknowledgment:** we aim to acknowledge new advisories within a few business
+days.
+- **Triage:** we review and confirm (or dismiss) reports as quickly as we can;
+  complex reports may take longer.
+- **Updates:** we respond in the advisory thread. If you have not heard back and
+  want to check in, add a comment to the advisory rather than opening a public
+  issue.
 
-You will need the following installed:
+Please keep technical details inside the private advisory until a fix has been
+released and coordinated disclosure has been agreed.
 
-*   **Rust**: Latest stable toolchain. `https://www.rust-lang.org/tools/install`
-*   **WASM Target**: Required for compiling Soroban contracts.
-    ```bash
-    rustup target add wasm32v1-none
-    ```
-*   **Stellar CLI**: For compiling, deploying, and invoking contracts.
-    ```bash
-    cargo install --locked stellar-cli
-    ```
+## Reporting bugs and requesting features
 
-### Building the Contracts
+For non-security issues, open a GitHub issue with a clear description, steps to
+reproduce, and the expected versus actual behavior.
 
-Because this is a Cargo workspace, you **do not** need to `cd` into individual contract directories to build them. You can manage everything from the root directory.
+## Proposing changes
 
-**For Linux / macOS Users (using Make):**
-```bash
-# Build all contracts
-make build
+1. Fork the repository and create a topic branch.
+2. Keep changes focused; avoid unrelated refactors in the same pull request.
+3. Describe the motivation and the change in the pull request body.
+4. Make sure existing tests and checks pass before requesting review.
 
-# Build specific contracts
-make build-escrow
-make build-delivery
-make build-dispute
+## Minimum supported Rust version (MSRV)
+
+The workspace declares a minimum supported Rust version (MSRV) via the
+`rust-version` field in the root `Cargo.toml`. All workspace crates inherit this
+value, so the minimum compiler contract is defined in exactly one place.
+
+- **CI enforcement:** the CI workflow checks the MSRV with the pinned toolchain,
+  so a dependency update that silently raises the required compiler will fail
+  the build rather than land unnoticed.
+- **Raising the MSRV:** raising the minimum is a deliberate, reviewed change.
+  Open a dedicated pull request that only bumps `rust-version` (and any
+  dependency changes that require it), get maintainer approval, and add a
+  changelog entry describing the new minimum and the reason for the bump. Do not
+  fold an MSRV bump into an unrelated feature or refactor PR.
+
+## Cargo publication policy
+
+This repository is a WASM workspace built from path dependencies. The contract
+crates and `shared_types` are **internal-only** and are marked `publish = false`
+in their manifests. They are not published to crates.io.
+
+Releases ship compiled WASM binaries through `.github/workflows/release.yml`.
+If you add a new crate, keep it internal (`publish = false`) unless there is an
+explicit, reviewed decision to publish it, in which case it must carry the
+required publishable metadata and a versioned dependency policy.
+
+## Local lint workflow
+
+`make lint` runs the same target/feature combinations as CI: a host clippy pass
+and a `wasm32v1-none` clippy pass. Passing only one of them locally does not
+guarantee CI will pass, so run the full command before opening a pull request.
+
+Before running the WASM lint pass for the first time, install the target:
+
+```sh
+rustup target add wasm32v1-none
 ```
 
-**For Windows Users (or users without Make):**
-```bash
-# Build all contracts
-cargo build --target wasm32v1-none --release
+The Unix (`Makefile`) and Windows (`Makefile.windows`) lint targets invoke the
+same checks so behavior stays aligned across platforms.
 
-# Build specific contracts
-cargo build -p escrow_contract --target wasm32v1-none --release
-cargo build -p delivery_contract --target wasm32v1-none --release
-cargo build -p dispute_resolution_contract --target wasm32v1-none --release
-```
+## Questions
 
-## Testing Guidelines
-
-Testing is a critical part of Soroban smart contract development.
-
-1. **Where to write tests:** Tests should be written in a `test.rs` file located directly inside the specific contract's directory (e.g., `contracts/escrow_contract/test.rs`).
-2. **Shared Types Testing:** Even though `shared_types` is not a smart contract, any helper functions, struct validation logic, or complex enum implementations added here *must* be accompanied by unit tests.
-3. **Running tests:** You can run all tests across the entire workspace from the root directory:
-
-**Using Make:**
-```bash
-make test
-```
-
-**Using Cargo (Windows/All):**
-```bash
-cargo test
-```
-
-*Note: Running `cargo test` generates `.json` ledger snapshot files (e.g., `test_init_and_get_status.1.json`). These are automatically ignored by our `.gitignore` and should **not** be committed.*
-
-## Feature Requests & Git Issues
-
-We believe the community should drive the project's priorities. 
-
-### Tackling Existing Issues
-When looking for something to work on, please check the GitHub Issues tab. We highly recommend starting with issues labeled `good first issue` or `help wanted` if you are new, as these are suitable for contributors getting familiar with the codebase.
-
-### Requesting a New Feature
-1.  **Check existing requests**: Browse existing Issues to see if someone has already suggested it.
-2.  **Open an Issue**: If your idea is new, open a GitHub Issue. Include:
-    *   A clear, descriptive title.
-    *   The problem or use case you're trying to solve in the logistics flow.
-    *   Your proposed solution or approach.
-
-## Submitting a Pull Request
-
-1.  **Ensure all tests pass**: Run `cargo test` from the root directory and ensure 100% of tests pass.
-2.  **Update documentation**: If you change the behavior of a contract, update the relevant markdown files in the `docs/` folder.
-3.  **Format your code**: Ensure your Rust code is properly formatted before committing.
-    ```bash
-    cargo fmt --all
-    ```
-4.  **Submit your PR** to the `main` branch. Provide a clear description of what your changes do, which issues they resolve, and any new cross-contract dependencies introduced.
-
-## Pinning GitHub Actions
-
-Every `uses:` entry in `.github/workflows/` **must be pinned to a full 40-character
-commit SHA**, with the human-readable version left as a trailing comment:
-
-```yaml
-uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-```
-
-Rationale: a mutable tag such as `@v1` or `@main` can be repointed to a different
-commit by the action's maintainer (or an attacker who compromises that account)
-at any time. The release workflow in particular runs a third-party action with a
-`GITHUB_TOKEN` that can write repository contents and publish the exact binaries
-users verify by checksum, so a floating tag there is an unacceptable
-supply-chain risk. Pinning by SHA freezes the code that actually runs.
-
-Rules:
-
-1. **All actions**, first-party (`actions/*`, `github/*`) and third-party alike,
-   are pinned by SHA. One policy, no exceptions, so a reviewer never has to
-   reason about which entries are "trusted enough" to float.
-2. The trailing `# vX.Y.Z` comment is **required**. It is what makes the pin
-   readable in review and is the version string Dependabot rewrites on bump.
-3. Pin to the SHA a released tag points at — not an arbitrary commit on `main`.
-   Get it with:
-   ```bash
-   gh api repos/<owner>/<repo>/tags --jq '.[] | "\(.name) \(.commit.sha)"'
-   ```
-4. Prefer the latest patch release within the major version already in use.
-   Bumping to a new **major** version is a deliberate change: do it in its own
-   commit and call out any behavior differences in the PR description.
-5. Keeping pins current is automated: `.github/dependabot.yml` runs the
-   `github-actions` ecosystem weekly and opens PRs that update both the SHA and
-   the version comment. Do not disable it.
-
-When you add or change a workflow, run a quick self-check that every `uses:`
-line has a 40-hex-character ref and a version comment before opening the PR.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the **MIT License**, same as the project.
+If anything here is unclear, open a regular issue and a maintainer will help.

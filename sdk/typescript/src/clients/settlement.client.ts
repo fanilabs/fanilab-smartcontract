@@ -14,7 +14,7 @@ export class SettlementClient {
   }
 
   async init(params: SettlementTypes.InitParams, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('init', [address(params.admin)], options);
+    await this.invoker.call('init', [address(params.admin), address(params.escrowContract)], options);
   }
 
   async getAdmin(options?: ContractInvokeOptions): Promise<string> {
@@ -26,21 +26,31 @@ export class SettlementClient {
     return value === null || value === undefined ? null : String(value);
   }
 
+  async setDriverPreference(
+    params: SettlementTypes.SetDriverPreferenceParams,
+    options?: ContractInvokeOptions
+  ): Promise<void> {
+    await this.invoker.call('set_driver_preference', [address(params.driver), address(params.toToken)], options);
+  }
+
   async executeSettlementSwap(
     params: SettlementTypes.ExecuteSettlementSwapParams,
     options?: ContractInvokeOptions
   ): Promise<void> {
-    await this.invoker.call(
-      'execute_settlement_swap',
-      [
-        address(params.caller),
-        address(params.fromToken),
-        address(params.toToken),
-        address(params.recipient),
-        i128(params.amount),
-        i128(params.minAmountOut),
-      ],
-      options
-    );
+    // The contract's execute_settlement_swap ABI takes seven arguments:
+    // caller, from_token, to_token, recipient, amount, min_amount_out, deadline.
+    const args = [
+      address(params.caller),
+      address(params.fromToken),
+      address(params.toToken),
+      address(params.recipient),
+      i128(params.amount),
+      i128(params.minAmountOut),
+      u64(params.deadline),
+    ];
+    if (args.length !== 7) {
+      throw new Error(`execute_settlement_swap expects 7 arguments, got ${args.length}`);
+    }
+    await this.invoker.call('execute_settlement_swap', args, options);
   }
 }

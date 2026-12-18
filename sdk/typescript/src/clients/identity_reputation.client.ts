@@ -2,9 +2,9 @@
  * Typed SDK client for IdentityReputationContract
  */
 
-import { ContractInvokeOptions, DriverProfile, DriverTier, ReputationConfig, UserProfile } from '../types/common.types';
+import { ContractInvokeOptions, DriverProfile, DriverStatus, DriverTier, ReputationConfig, UserProfile } from '../types/common.types';
 import * as IdentityReputationTypes from '../types/identity_reputation.types';
-import { ContractInvoker, address, bool, u32, u64 } from './invoker';
+import { ContractInvoker, ScVal, address, bool, map, u32, u64 } from './invoker';
 
 export class IdentityReputationClient {
   private readonly invoker: ContractInvoker;
@@ -43,6 +43,10 @@ export class IdentityReputationClient {
     await this.invoker.call('set_delivery_contract', [address(params.admin), address(params.deliveryContract)], options);
   }
 
+  async confirmDeliveryContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_delivery_contract', [], options);
+  }
+
   async setDisputeContract(params: IdentityReputationTypes.SetDisputeContractParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('set_dispute_contract', [address(params.admin), address(params.disputeContract)], options);
   }
@@ -63,8 +67,8 @@ export class IdentityReputationClient {
     return Boolean(await this.invoker.call('has_driver_profile', [address(driver)], options));
   }
 
-  async registerDriver(driver: string, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('register_driver', [address(driver)], options);
+  async registerDriver(driver: string, options?: ContractInvokeOptions): Promise<DriverProfile> {
+    return decodeDriverProfile(await this.invoker.call('register_driver', [address(driver)], options));
   }
 
   async registerUser(user: string, options?: ContractInvokeOptions): Promise<UserProfile> {
@@ -113,14 +117,26 @@ export class IdentityReputationClient {
   async isEligibleForEnterprise(driver: string, options?: ContractInvokeOptions): Promise<boolean> {
     return Boolean(await this.invoker.call('is_eligible_for_enterprise', [address(driver)], options));
   }
+
+  async suspendDriver(params: IdentityReputationTypes.SuspendDriverParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('suspend_driver', [address(params.admin), address(params.driver)], options);
+  }
+
+  async reinstateDriver(params: IdentityReputationTypes.ReinstateDriverParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('reinstate_driver', [address(params.admin), address(params.driver)], options);
+  }
+
+  async isDriverSuspended(driver: string, options?: ContractInvokeOptions): Promise<boolean> {
+    return Boolean(await this.invoker.call('is_driver_suspended', [address(driver)], options));
+  }
 }
 
-function mapConfig(config: ReputationConfig): unknown {
-  return {
-    base_points: config.basePoints,
-    heavy_cargo_points: config.heavyCargoPoints,
-    fragile_points: config.fragilePoints,
-  };
+function mapConfig(config: ReputationConfig): ScVal {
+  return map([
+    ['base_points', u32(config.basePoints)],
+    ['heavy_cargo_points', u32(config.heavyCargoPoints)],
+    ['fragile_points', u32(config.fragilePoints)],
+  ]);
 }
 
 function decodeReputationConfig(value: unknown): ReputationConfig {
@@ -136,7 +152,7 @@ function decodeUserProfile(value: unknown): UserProfile {
   const profile = value as Record<string, unknown>;
   return {
     address: String(profile.address),
-    registeredAt: Number(profile.registered_at ?? 0),
+    registeredAt: BigInt(String(profile.registered_at ?? 0)),
   };
 }
 
@@ -146,7 +162,15 @@ function decodeDriverProfile(value: unknown): DriverProfile {
     address: String(profile.address),
     deliveriesCompleted: Number(profile.deliveries_completed ?? 0),
     reputationScore: Number(profile.reputation_score ?? 0),
-    registeredAt: Number(profile.registered_at ?? 0),
+    registeredAt: BigInt(String(profile.registered_at ?? 0)),
     kycVerified: Boolean(profile.kyc_verified),
+    status: decodeDriverStatus(profile.status),
   };
+}
+
+function decodeDriverStatus(value: unknown): DriverStatus {
+  const status = String(value ?? '');
+  return status === DriverStatus.Suspended
+    ? DriverStatus.Suspended
+    : DriverStatus.Active;
 }

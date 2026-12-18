@@ -2,7 +2,19 @@
  * Type definitions for escrow contract functions
  */
 
-import { EscrowStatus, ProtocolConfig, EscrowRecord } from './common.types';
+/**
+ * Contract-specific error codes raised by `escrow_contract::EscrowError`.
+ * Shared failures use the `ErrorCodes` map in `common.types.ts`.
+ */
+export const EscrowErrorCodes = {
+  InvalidFee: 5,
+  InvalidToken: 6,
+  InvalidAmount: 7,
+  NoPendingSettlementChange: 8,
+  InvalidDriver: 10,
+  InvalidParties: 11,
+  BatchTooLarge: 12,
+} as const;
 
 export interface InitParams {
   admin: string;
@@ -13,6 +25,23 @@ export interface InitParams {
 export interface UpdatePlatformFeeParams {
   admin: string;
   newFeeBps: number;
+}
+
+export interface VolumeTier {
+  /** Wide on-chain counter, encoded as `i128`. */
+  volumeThreshold: bigint;
+  discountBps: number;
+}
+
+export interface SetVolumeTiersParams {
+  admin: string;
+  tiers: VolumeTier[];
+}
+
+export interface SweepUntrackedBalanceParams {
+  admin: string;
+  token: string;
+  recipient: string;
 }
 
 export interface CreateEscrowParams {
@@ -33,7 +62,9 @@ export interface CreateEscrowBatchParams {
     deliveryId: bigint;
     driver: string;
     amount: bigint;
+    fleetId?: bigint;
   }>;
+  fleetId?: bigint;
 }
 
 export interface ReleaseEscrowParams {
@@ -68,6 +99,15 @@ export interface ReleaseHoldbackEscrowParams {
   deliveryId: bigint;
 }
 
+/**
+ * Parameters for the permissionless `release_expired_holdback` fallback
+ * (Issue #452). No `caller` is required — anyone may submit it once the
+ * holdback window has elapsed.
+ */
+export interface ReleaseExpiredHoldbackParams {
+  deliveryId: bigint;
+}
+
 export interface MarkHoldbackEscrowParams {
   caller: string;
   deliveryId: bigint;
@@ -82,9 +122,38 @@ export interface ReclaimExpiredEscrowParams {
   deliveryId: bigint;
 }
 
+/**
+ * Parameters for the admin-only `sweep_untracked_balance` operation
+ * (Issue #450).
+ */
+export interface SweepParams {
+  /** Contract admin authorising the sweep. */
+  admin: string;
+  /** Token whose untracked balance is swept. */
+  token: string;
+  /** Treasury wallet the untracked balance is transferred to. */
+  recipient: string;
+}
+
 export interface SetSettlementContractParams {
   admin: string;
   settlementContract: string;
+}
+
+/**
+ * Mirrors the Rust `PendingSettlementContract` struct returned by
+ * `get_pending_settlement_contract`. Present only when a timelock proposal
+ * is in-flight; `null` means no change is pending.
+ */
+export interface PendingSettlementContractInfo {
+  /** The proposed new settlement contract address. */
+  settlementContract: string;
+  /** Unix timestamp (seconds) after which the change may be confirmed. */
+  activatesAt: bigint;
+}
+
+export interface ConfirmSettlementContractParams {
+  admin: string;
 }
 
 export interface SetFleetManagementContractParams {

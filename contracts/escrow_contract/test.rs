@@ -2,11 +2,11 @@ extern crate std;
 
 use super::*;
 use proptest::prelude::*;
-use shared_types::{EscrowReleasedEvent, FaniLabError};
+use shared_types::{DeliveryId, EscrowFundedEvent, EscrowReleasedEvent, FaniLabError};
 use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Deployer as _, Events, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    xdr, Address, Env, TryFromVal, TryIntoVal, Val,
+    xdr, Address, Env, IntoVal, TryFromVal, TryIntoVal, Val,
 };
 
 fn arm_reentrant_mock(env: &Env, target: &Address, attacker: &Address, method: &str, delivery_id: u64) {
@@ -53,6 +53,18 @@ fn setup_token(env: &Env, admin: &Address) -> Address {
         .address()
 }
 
+/// Registers and configures a fresh `dispute_resolution_contract` stand-in,
+/// returning its address.
+///
+/// `raise_dispute` is restricted to that address (Issue #445) so that pausing
+/// an escrow can only ever happen as part of a recorded dispute. Tests that
+/// drive `raise_dispute` directly therefore have to configure one first.
+fn new_dispute_contract(env: &Env, client: &EscrowContractClient, admin: &Address) -> Address {
+    let dispute = Address::generate(env);
+    client.set_dispute_resolution_contract(admin, &dispute);
+    dispute
+}
+
 fn mint(env: &Env, token: &Address, to: &Address, amount: i128) {
     StellarAssetClient::new(env, token).mint(to, &amount);
 }
@@ -96,6 +108,7 @@ impl MaliciousSettlementContract {
         _recipient: Address,
         _amount: i128,
         _min_amount_out: i128,
+        _deadline: u64,
     ) {
         let target: Address = env
             .storage()
@@ -157,6 +170,7 @@ impl MaliciousPreferenceContract {
         _recipient: Address,
         _amount: i128,
         _min_amount_out: i128,
+        _deadline: u64,
     ) {
         let target: Address = env
             .storage()
@@ -176,6 +190,10 @@ struct ReentrantToken;
 
 #[contractimpl]
 impl ReentrantToken {
+    pub fn decimals(_env: Env) -> u32 {
+        7
+    }
+
     pub fn mint(env: Env, to: Address, amount: i128) {
         let key = Symbol::new(&env, "balance");
         let mut balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
@@ -222,6 +240,9 @@ impl ReentrantToken {
             balance = balance.saturating_sub(amount);
             env.storage().persistent().set(&key, &balance);
         }
+        env.storage()
+            .persistent()
+            .set(&Symbol::new(&env, "owner"), &to);
     }
 }
 
@@ -250,6 +271,20 @@ fn test_init_and_platform_fee_default() {
 
     assert_eq!(client.get_platform_fee(), 0);
     assert_eq!(client.get_admin(), admin);
+}
+
+#[test]
+fn test_init_rejects_address_without_token_interface() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let invalid_token = Address::generate(&env);
+
+    let result = client.try_init(&admin, &invalid_token, &0);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidToken.into()),
+        _ => panic!("Expected EscrowError::InvalidToken"),
+    }
 }
 
 #[test]
@@ -409,9 +444,35 @@ fn test_create_escrow_duplicate_delivery_rejected() {
 
     let result = client.try_create_escrow(&sender, &recipient, &driver, &2u64, &token, &500, &None);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::DuplicateDelivery.into()),
-        _ => panic!("Expected EscrowError::DuplicateDelivery"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::DuplicateDelivery.into()),
+        _ => panic!("Expected FaniLabError::DuplicateDelivery"),
     }
+}
+
+#[test]
+fn test_create_escrow_emits_typed_funded_event() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(&sender, &recipient, &driver, &10u64, &token, &1000, &None);
+
+    let (topics, data) = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, events::escrow_funded(&env));
+    let funded: EscrowFundedEvent =
+        EscrowFundedEvent::try_from_val(&env, &data).expect("invalid escrow_funded payload");
+    assert_eq!(funded.delivery_id, 10);
+    assert_eq!(funded.sender, sender);
+    assert_eq!(funded.token, token);
+    assert_eq!(funded.amount, 1000);
 }
 
 #[test]
@@ -504,11 +565,12 @@ fn test_raise_dispute_pauses_escrow_and_records_metadata() {
     mint(&env, &token, &sender, 700);
     client.create_escrow(&sender, &recipient, &driver, &6u64, &token, &700, &None);
 
-    client.raise_dispute(&recipient, &6u64);
+    let dispute = new_dispute_contract(&env, &client, &admin);
+    client.raise_dispute(&dispute, &6u64);
 
     let record = client.get_escrow(&6u64);
     assert_eq!(record.status, EscrowStatus::Paused);
-    assert_eq!(record.disputed_by, Some(recipient));
+    assert_eq!(record.disputed_by, Some(dispute));
     assert_eq!(record.disputed_at, Some(env.ledger().timestamp()));
 }
 
@@ -528,7 +590,7 @@ fn test_refund_from_paused_state_by_admin_allowed() {
     mint(&env, &token, &sender, 300);
 
     client.create_escrow(&sender, &recipient, &driver, &7u64, &token, &300, &None);
-    client.raise_dispute(&sender, &7u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &7u64);
     client.refund_escrow(&admin, &7u64);
 
     assert_eq!(balance(&env, &token, &sender), 300);
@@ -555,7 +617,7 @@ fn test_sender_cannot_self_refund_disputed_escrow() {
     mint(&env, &token, &sender, 300);
 
     client.create_escrow(&sender, &recipient, &driver, &910u64, &token, &300, &None);
-    client.raise_dispute(&sender, &910u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &910u64);
 
     let result = client.try_refund_escrow(&sender, &910u64);
     match result {
@@ -584,12 +646,12 @@ fn test_release_from_paused_state_rejected_with_invalid_state() {
     mint(&env, &token, &sender, 300);
 
     client.create_escrow(&sender, &recipient, &driver, &8u64, &token, &300, &None);
-    client.raise_dispute(&recipient, &8u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &8u64);
 
     let result = client.try_release_escrow(&admin, &8u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
     }
 }
 
@@ -613,8 +675,8 @@ fn test_refund_on_released_escrow_rejected_with_invalid_state() {
 
     let result = client.try_refund_escrow(&admin, &9u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
     }
 }
 
@@ -648,8 +710,8 @@ fn test_insufficient_funds_guard_on_release() {
 
     let result = client.try_release_escrow(&admin, &10u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InsufficientFunds.into()),
-        _ => panic!("Expected EscrowError::InsufficientFunds"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InsufficientFunds.into()),
+        _ => panic!("Expected FaniLabError::InsufficientFunds"),
     }
 }
 
@@ -701,7 +763,7 @@ fn test_resolve_dispute_refund_with_insufficient_funds() {
     mint(&env, &token, &sender, 200);
     client.create_escrow(&sender, &recipient, &driver, &11u64, &token, &200, &None);
 
-    client.raise_dispute(&sender, &11u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &11u64);
 
     env.as_contract(&contract_id, || {
         let mut record: EscrowRecord = env
@@ -717,8 +779,8 @@ fn test_resolve_dispute_refund_with_insufficient_funds() {
 
     let result = client.try_resolve_dispute(&admin, &11u64, &false);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InsufficientFunds.into()),
-        _ => panic!("Expected EscrowError::InsufficientFunds"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InsufficientFunds.into()),
+        _ => panic!("Expected FaniLabError::InsufficientFunds"),
     }
 }
 
@@ -874,7 +936,7 @@ fn test_get_escrow_not_found() {
 
     let result = client.try_get_escrow(&999u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::DeliveryNotFound.into()),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::DeliveryNotFound.into()),
         _ => panic!("Expected DeliveryNotFound"),
     }
 }
@@ -1012,6 +1074,52 @@ fn test_update_slippage_tolerance() {
 }
 
 #[test]
+fn test_update_slippage_tolerance_rejects_values_above_maximum() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    let result = client.try_update_slippage_tolerance(
+        &admin,
+        &(constants::MAX_SLIPPAGE_TOLERANCE_BPS + 1),
+    );
+
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidSlippageTolerance.into()),
+        _ => panic!("Expected EscrowError::InvalidSlippageTolerance"),
+    }
+    assert_eq!(client.get_slippage_tolerance(), 500);
+}
+
+/// Issue #469 — the setter must publish `slippage_tolerance_updated` with the
+/// old and new bps so indexers can track slippage-constraint history.
+#[test]
+fn test_update_slippage_tolerance_emits_event() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    client.update_slippage_tolerance(&admin, &1000); // 10%
+
+    let (topics, data) = last_event(&env);
+    let expected: Symbol = events::slippage_tolerance_updated(&env);
+    assert_eq!(topics.len(), 1);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(); assert_eq!(topic, expected);
+
+    let payload: SlippageToleranceUpdated = SlippageToleranceUpdated::try_from_val(&env, &data)
+        .expect("failed to decode slippage_tolerance_updated payload");
+    assert_eq!(payload.old_slippage_bps, 500); // default 5%
+    assert_eq!(payload.new_slippage_bps, 1000);
+}
+
+#[test]
 fn test_escrow_expires_after_ttl() {
     let (env, contract_id) = setup_env();
     let client = EscrowContractClient::new(&env, &contract_id);
@@ -1088,8 +1196,8 @@ fn test_cannot_reclaim_non_expired_escrow() {
 
     let result = client.try_reclaim_expired_escrow(&202u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
     }
 }
 
@@ -1116,8 +1224,8 @@ fn test_cannot_reclaim_released_escrow() {
 
     let result = client.try_reclaim_expired_escrow(&203u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
     }
 }
 
@@ -1206,7 +1314,7 @@ fn test_total_locked_decreases_on_dispute_resolve() {
     client.create_escrow(&sender, &recipient, &driver, &304u64, &token, &1000, &None);
     assert_eq!(client.get_total_locked(&token), 1000);
 
-    client.raise_dispute(&recipient, &304u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &304u64);
     assert_eq!(client.get_total_locked(&token), 1000);
 
     client.resolve_dispute(&admin, &304u64, &false);
@@ -1231,7 +1339,7 @@ fn test_total_locked_decreases_on_dispute_split() {
     client.create_escrow(&sender, &recipient, &driver, &305u64, &token, &1000, &None);
     assert_eq!(client.get_total_locked(&token), 1000);
 
-    client.raise_dispute(&recipient, &305u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &305u64);
     client.resolve_dispute_split(&admin, &305u64, &5000);
     assert_eq!(client.get_total_locked(&token), 0);
 }
@@ -1258,6 +1366,39 @@ fn test_sweep_untracked_balance_recovers_mistaken_transfer() {
     mint(&env, &token, &contract_id, 1000);
     assert_eq!(balance(&env, &token, &contract_id), 2000);
 
+    client.sweep_untracked_balance(&admin, &token, &recovery_address);
+
+    assert_eq!(balance(&env, &token, &contract_id), 1000);
+    assert_eq!(balance(&env, &token, &recovery_address), 1000);
+    assert_eq!(client.get_total_locked(&token), 1000);
+}
+
+#[test]
+fn test_sweep_untracked_balance_while_paused() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let recovery_address = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 2000);
+
+    client.create_escrow(&sender, &recipient, &driver, &400u64, &token, &1000, &None);
+    assert_eq!(client.get_total_locked(&token), 1000);
+
+    mint(&env, &token, &contract_id, 1000);
+    assert_eq!(balance(&env, &token, &contract_id), 2000);
+
+    // Pause the protocol
+    client.set_paused(&admin, &true);
+
+    // Should succeed even though paused
     client.sweep_untracked_balance(&admin, &token, &recovery_address);
 
     assert_eq!(balance(&env, &token, &contract_id), 1000);
@@ -1312,6 +1453,44 @@ fn test_sweep_untracked_balance_unauthorized_rejected() {
     }
 }
 
+#[test]
+fn test_sweep_untracked_balance_rejects_contract_as_recipient() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    let result = client.try_sweep_untracked_balance(&admin, &token, &contract_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for self-transfer"),
+    }
+}
+
+#[test]
+fn test_sweep_untracked_balance_extends_instance_ttl() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &contract_id, 100);
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += ttl::LEDGER_TTL_EXTEND_TO - 10;
+    });
+    client.sweep_untracked_balance(&admin, &token, &Address::generate(&env));
+
+    let remaining_ttl = env.deployer().get_contract_instance_ttl(&contract_id);
+    assert!(
+        remaining_ttl >= ttl::LEDGER_TTL_THRESHOLD,
+        "sweep_untracked_balance must extend instance TTL (got {remaining_ttl})"
+    );
+}
+
 // ── Issue #90: clear_settlement_contract tests ──────────────────────────────
 
 #[test]
@@ -1333,6 +1512,26 @@ fn test_clear_settlement_contract_reverts_to_none() {
 
     client.clear_settlement_contract(&admin);
     assert_eq!(client.get_settlement_contract(), None);
+}
+
+#[test]
+fn test_clear_settlement_contract_emits_audit_event() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    client.clear_settlement_contract(&admin);
+
+    let (topics, data) = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, Symbol::new(&env, "settlement_contract_cleared"));
+    assert_eq!(
+        data,
+        (admin, env.ledger().timestamp()).into_val(&env)
+    );
 }
 
 #[test]
@@ -1377,8 +1576,8 @@ fn test_confirm_settlement_contract_before_timelock_rejected() {
 
     let result = client.try_confirm_settlement_contract(&admin);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::TimelockNotElapsed.into()),
-        _ => panic!("Expected EscrowError::TimelockNotElapsed"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::TimelockNotElapsed.into()),
+        _ => panic!("Expected FaniLabError::TimelockNotElapsed"),
     }
 }
 
@@ -1532,6 +1731,80 @@ fn test_propose_admin_sets_pending_admin() {
 }
 
 #[test]
+fn test_propose_admin_emits_event_and_admin_can_cancel_proposal() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    let new_admin = Address::generate(&env);
+
+    client.init(&admin, &token, &0);
+    client.propose_admin(&admin, &new_admin);
+
+    let (topics, data) = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, events::admin_proposed(&env));
+    let payload: (Address, Address) =
+        <(Address, Address)>::try_from_val(&env, &data).unwrap();
+    assert_eq!(payload, (admin.clone(), new_admin.clone()));
+
+    client.cancel_admin_proposal(&admin);
+    assert_eq!(client.get_admin(), admin);
+    match client.try_accept_admin(&new_admin) {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState after cancelling the proposal"),
+    }
+
+    let (topics, data) = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, events::admin_proposal_cancelled(&env));
+    let payload: (Address, Address) =
+        <(Address, Address)>::try_from_val(&env, &data).unwrap();
+    assert_eq!(payload, (admin, new_admin));
+}
+
+#[test]
+fn test_cancel_admin_proposal_rejects_non_admin() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    let new_admin = Address::generate(&env);
+
+    client.init(&admin, &token, &0);
+    client.propose_admin(&admin, &new_admin);
+
+    match client.try_cancel_admin_proposal(&attacker) {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized for non-admin cancellation"),
+    }
+
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+}
+
+#[test]
+fn test_cancel_admin_proposal_requires_pending_nomination() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    match client.try_cancel_admin_proposal(&admin) {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState when no proposal is pending"),
+    }
+}
+
+#[test]
 fn test_accept_admin_completes_transfer() {
     let (env, contract_id) = setup_env();
     let client = EscrowContractClient::new(&env, &contract_id);
@@ -1593,7 +1866,7 @@ fn test_resolve_dispute_split_50_50() {
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &400u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &400u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &400u64);
 
     client.resolve_dispute(&admin, &400u64, &true);
 
@@ -1619,7 +1892,7 @@ fn test_resolve_dispute_refund_emits_escrow_refunded_event() {
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &401u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &401u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &401u64);
 
     client.resolve_dispute(&admin, &401u64, &false);
 
@@ -1671,7 +1944,7 @@ fn test_resolve_dispute_split_0_100() {
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &402u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &402u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &402u64);
 
     client.resolve_dispute_split(&admin, &402u64, &5000);
 
@@ -1725,7 +1998,7 @@ fn test_resolve_dispute_split_100_0() {
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &403u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &403u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &403u64);
 
     client.resolve_dispute(&admin, &403u64, &true);
 
@@ -1889,7 +2162,13 @@ fn test_release_holdback_escrow_rejects_reentrancy_via_fleet_get_payout_address(
         &1000,
         &Some(1u64),
     );
-    client.mark_holdback_escrow(&recipient, &901u64);
+    let delivery_contract = Address::generate(&env);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &901u64);
 
     let fleet = env.register(MaliciousFleetContract, ());
     arm_reentrant_mock(&env, &fleet, &contract_id, "release_holdback_escrow", 901);
@@ -2184,6 +2463,7 @@ fn test_release_holdback_escrow_applies_volume_discount() {
     let token_admin = Address::generate(&env);
     let token = setup_token(&env, &token_admin);
 
+    let delivery_contract = Address::generate(&env);
     client.init(&admin, &token, &100); // 1% base fee
     mint(&env, &token, &sender, 3000);
 
@@ -2202,7 +2482,12 @@ fn test_release_holdback_escrow_applies_volume_discount() {
     assert_eq!(balance(&env, &token, &admin), 10);
 
     client.create_escrow(&sender, &recipient, &driver, &514u64, &token, &1000, &None);
-    client.mark_holdback_escrow(&recipient, &514u64);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &514u64);
     client.release_holdback_escrow(&recipient, &514u64);
 
     assert_eq!(balance(&env, &token, &driver), 990 + 994); // 1000 - 6 discounted fee
@@ -2242,7 +2527,7 @@ fn test_resolve_dispute_release_to_driver_applies_volume_discount() {
     assert_eq!(balance(&env, &token, &admin), 10);
 
     client.create_escrow(&sender, &recipient, &driver, &516u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &516u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &516u64);
     client.resolve_dispute(&admin, &516u64, &true);
 
     assert_eq!(balance(&env, &token, &driver), 990 + 994); // 1000 - 6 discounted fee
@@ -2617,7 +2902,7 @@ fn test_resolve_dispute_updates_state_before_release_transfer() {
     mint(&env, &token, &sender, 2000);
 
     client.create_escrow(&sender, &recipient, &driver, &502u64, &token, &2000, &None);
-    client.raise_dispute(&sender, &502u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &502u64);
     client.resolve_dispute(&admin, &502u64, &true);
 
     let record = client.get_escrow(&502u64);
@@ -2691,7 +2976,7 @@ fn test_resolve_dispute_refund_sets_refunded_status() {
     mint(&env, &token, &sender, 2000);
 
     client.create_escrow(&sender, &recipient, &driver, &503u64, &token, &2000, &None);
-    client.raise_dispute(&sender, &503u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &503u64);
     client.resolve_dispute(&admin, &503u64, &false);
 
     let record = client.get_escrow(&503u64);
@@ -2715,7 +3000,7 @@ fn test_resolve_dispute_split_updates_state_before_transfer() {
     mint(&env, &token, &sender, 2000);
 
     client.create_escrow(&sender, &recipient, &driver, &504u64, &token, &2000, &None);
-    client.raise_dispute(&sender, &504u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &504u64);
     client.resolve_dispute_split(&admin, &504u64, &3000);
 
     let record = client.get_escrow(&504u64);
@@ -2744,8 +3029,8 @@ fn test_double_release_prevented_by_state_check() {
 
     let result = client.try_release_escrow(&admin, &505u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState on double-release attempt"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState on double-release attempt"),
     }
 
     assert_eq!(balance(&env, &token, &driver), 2000);
@@ -2786,8 +3071,8 @@ fn test_cannot_release_already_refunded_escrow() {
 
     let result = client.try_release_escrow(&admin, &506u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
     }
 
     assert_eq!(balance(&env, &token, &sender), 2000);
@@ -3287,7 +3572,7 @@ fn test_batch_invalid_element_leaves_no_partial_state() {
     for delivery_id in [400u64, 401u64, 402u64] {
         let result = client.try_get_escrow(&delivery_id);
         match result {
-            Err(Ok(err)) => assert_eq!(err, EscrowError::DeliveryNotFound.into()),
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::DeliveryNotFound.into()),
             _ => panic!("Expected DeliveryNotFound for delivery {delivery_id}"),
         }
     }
@@ -3394,6 +3679,49 @@ fn test_resolve_dispute_rejected_while_paused() {
     match result {
         Err(Ok(err)) => assert_eq!(err, FaniLabError::ProtocolPaused.into()),
         _ => panic!("Expected FaniLabError::ProtocolPaused"),
+    }
+}
+
+#[test]
+fn test_configured_dispute_contract_blocks_direct_admin_resolution() {
+    let (env, contract_id) = setup_env();
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token = setup_token(&env, &Address::generate(&env));
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let dispute_contract = Address::generate(&env);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, HIGH_VALUE_DISPUTE_THRESHOLD);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &1940u64,
+        &token,
+        &HIGH_VALUE_DISPUTE_THRESHOLD,
+        &None,
+    );
+    client.set_dispute_resolution_contract(&admin, &dispute_contract);
+    env.as_contract(&contract_id, || {
+        let key = shared_types::escrow_key(1940);
+        let mut record: EscrowRecord = env.storage().persistent().get(&key).unwrap();
+        record.status = EscrowStatus::Paused;
+        env.storage().persistent().set(&key, &record);
+    });
+
+    let result = client.try_resolve_dispute(&admin, &1940u64, &true);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected configured dispute contract to gate direct resolution"),
+    }
+
+    let split_result = client.try_resolve_dispute_split(&admin, &1940u64, &5000);
+    match split_result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected configured dispute contract to gate direct split resolution"),
     }
 }
 
@@ -3547,6 +3875,11 @@ fn setup_confirmed_delivery_in_holdback(
     let token = setup_token(&env, &token_admin);
 
     escrow_client.init(&admin, &token, &0);
+    escrow_client.set_delivery_contract(&admin, &delivery_contract_id);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    escrow_client.confirm_delivery_contract();
     delivery_client.init(&admin, &escrow_contract_id);
     // Only delivery_contract needs authority to call increase_reputation here;
     // the dispute_resolution_contract slot is unused by this flow.
@@ -3611,6 +3944,7 @@ fn setup_holdback_escrow(
     let sender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let driver = Address::generate(&env);
+    let delivery_contract = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token = setup_token(&env, &token_admin);
 
@@ -3625,7 +3959,12 @@ fn setup_holdback_escrow(
         &amount,
         &None,
     );
-    client.mark_holdback_escrow(&recipient, &delivery_id);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &delivery_id);
 
     (env, contract_id, token, admin, sender, recipient, driver)
 }
@@ -3769,10 +4108,16 @@ fn test_release_holdback_escrow_still_pays_driver_after_fix() {
     let token_admin = Address::generate(&env);
     let token = setup_token(&env, &token_admin);
 
+    let delivery_contract = Address::generate(&env);
     client.init(&admin, &token, &500);
     mint(&env, &token, &sender, 1000);
     client.create_escrow(&sender, &recipient, &driver, &923u64, &token, &1000, &None);
-    client.mark_holdback_escrow(&recipient, &923u64);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &923u64);
 
     client.release_holdback_escrow(&recipient, &923u64);
 
@@ -3919,7 +4264,7 @@ fn test_resolve_dispute_release_with_insufficient_funds() {
     mint(&env, &token, &sender, 200);
     client.create_escrow(&sender, &recipient, &driver, &194u64, &token, &200, &None);
 
-    client.raise_dispute(&sender, &194u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &194u64);
 
     // Inflate record.amount to exceed the real contract balance so the guard fires.
     env.as_contract(&contract_id, || {
@@ -3936,8 +4281,8 @@ fn test_resolve_dispute_release_with_insufficient_funds() {
 
     let result = client.try_resolve_dispute(&admin, &194u64, &true);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InsufficientFunds.into()),
-        _ => panic!("Expected EscrowError::InsufficientFunds"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InsufficientFunds.into()),
+        _ => panic!("Expected FaniLabError::InsufficientFunds"),
     }
     // State must not have been mutated; escrow remains Paused.
     assert_eq!(client.get_escrow(&194u64).status, EscrowStatus::Paused);
@@ -3962,7 +4307,7 @@ fn test_resolve_dispute_release_fully_funded_succeeds() {
     mint(&env, &token, &sender, 1000);
     client.create_escrow(&sender, &recipient, &driver, &195u64, &token, &1000, &None);
 
-    client.raise_dispute(&sender, &195u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &195u64);
     client.resolve_dispute(&admin, &195u64, &true);
 
     assert_eq!(client.get_escrow(&195u64).status, EscrowStatus::Released);
@@ -3979,41 +4324,103 @@ fn test_resolve_dispute_release_fully_funded_succeeds() {
 /// post-delivery disputes completely unreachable on-chain.
 #[test]
 fn test_raise_dispute_from_holdback_moves_to_paused() {
-    let (env, contract_id, _token, _admin, _sender, recipient, _driver) =
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
         setup_holdback_escrow(930, 500);
     let client = EscrowContractClient::new(&env, &contract_id);
 
-    client.raise_dispute(&recipient, &930u64);
+    let dispute = new_dispute_contract(&env, &client, &admin);
+    client.raise_dispute(&dispute, &930u64);
 
     let record = client.get_escrow(&930u64);
     assert_eq!(record.status, EscrowStatus::Paused);
-    assert_eq!(record.disputed_by, Some(recipient));
+    assert_eq!(record.disputed_by, Some(dispute));
     assert!(record.disputed_at.is_some());
 }
 
-/// All three parties (sender, recipient, driver) may raise a dispute from
-/// Holdback, not just the recipient who confirmed.
+/// Issue #445 regression: a plain user cannot pause an escrow by calling
+/// `raise_dispute` directly, even after a dispute contract has been
+/// configured.
+///
+/// This is the exact exploit from the issue: before the fix any delivery party
+/// could move the escrow to `Paused` outside the dispute state machine. The
+/// escrow resolution entry points all require an open `DisputeCase` in
+/// `dispute_resolution_contract`, which such a call never creates — so the
+/// locked funds were permanently unrecoverable.
 #[test]
-fn test_raise_dispute_from_holdback_all_parties_allowed() {
-    // Three separate escrows each in Holdback; one dispute raised per party.
+fn test_raise_dispute_direct_user_call_is_unauthorized() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    // A dispute contract IS configured: the rejection must come from the
+    // caller check, not from a missing configuration.
+    new_dispute_contract(&env, &client, &admin);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(&sender, &recipient, &driver, &445u64, &token, &1000, &None);
+
+    for party in [sender.clone(), recipient.clone(), driver.clone()] {
+        let result = client.try_raise_dispute(&party, &445u64);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+            _ => panic!("Expected FaniLabError::Unauthorized"),
+        }
+    }
+
+    // Funds untouched and no dispute recorded: the escrow is still Locked and
+    // the contract still holds the full amount.
+    let record = client.get_escrow(&445u64);
+    assert_eq!(record.status, EscrowStatus::Locked);
+    assert_eq!(record.disputed_by, None);
+    assert_eq!(balance(&env, &token, &contract_id), 1000);
+}
+
+/// Issue #445 regression: the delivery parties themselves can no longer raise
+/// a dispute directly on the escrow contract.
+///
+/// Before the fix each of the sender, recipient, and driver could pause the
+/// escrow on their own. No `DisputeCase` was ever created, so the funds stayed
+/// `Paused` forever: `resolve_dispute` / `resolve_dispute_split` are reachable
+/// only through the dispute contract and both require an open case. Disputes
+/// must now be raised via `dispute_resolution_contract::raise_dispute`, which
+/// records the case before freezing funds.
+#[test]
+fn test_raise_dispute_from_holdback_rejected_for_all_parties() {
+    // Three separate escrows each in Holdback; one direct call per party.
     for (delivery_id, setup_fn) in [
         (931u64, "sender"),
         (932u64, "recipient"),
         (933u64, "driver"),
     ] {
-        let (env, contract_id, _token, _admin, sender, recipient, driver) =
+        let (env, contract_id, _token, admin, sender, recipient, driver) =
             setup_holdback_escrow(delivery_id, 500);
         let client = EscrowContractClient::new(&env, &contract_id);
+        // Configure a dispute contract: the rejection must come from the caller
+        // check, not from a missing configuration.
+        new_dispute_contract(&env, &client, &admin);
 
         let caller = match setup_fn {
-            "sender" => sender.clone(),
-            "recipient" => recipient.clone(),
-            "driver" => driver.clone(),
-            _ => unreachable!(),
+            "sender" => sender,
+            "recipient" => recipient,
+            _ => driver,
         };
 
-        client.raise_dispute(&caller, &delivery_id);
-        assert_eq!(client.get_escrow(&delivery_id).status, EscrowStatus::Paused);
+        let result = client.try_raise_dispute(&caller, &delivery_id);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+            _ => panic!("Expected FaniLabError::Unauthorized for a direct party call"),
+        }
+
+        // The escrow must be untouched: still in Holdback, still holding funds.
+        let record = client.get_escrow(&delivery_id);
+        assert_eq!(record.status, EscrowStatus::Holdback);
+        assert_eq!(record.disputed_by, None);
     }
 }
 
@@ -4034,11 +4441,12 @@ fn test_raise_dispute_from_locked_still_works() {
     mint(&env, &token, &sender, 500);
     client.create_escrow(&sender, &recipient, &driver, &934u64, &token, &500, &None);
 
-    client.raise_dispute(&sender, &934u64);
+    let dispute = new_dispute_contract(&env, &client, &admin);
+    client.raise_dispute(&dispute, &934u64);
 
     let record = client.get_escrow(&934u64);
     assert_eq!(record.status, EscrowStatus::Paused);
-    assert_eq!(record.disputed_by, Some(sender));
+    assert_eq!(record.disputed_by, Some(dispute));
 }
 
 /// Terminal states (Released, Refunded, Split) are still rejected by
@@ -4061,31 +4469,32 @@ fn test_raise_dispute_rejects_terminal_states() {
     mint(&env, &token, &sender, 500);
     client.create_escrow(&sender, &recipient, &driver, &935u64, &token, &500, &None);
     client.release_escrow(&recipient, &935u64);
-    let result = client.try_raise_dispute(&sender, &935u64);
+    let dispute = new_dispute_contract(&env, &client, &admin);
+    let result = client.try_raise_dispute(&dispute, &935u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Released"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Released"),
     }
 
     // Refunded state
     mint(&env, &token, &sender, 500);
     client.create_escrow(&sender, &recipient, &driver, &936u64, &token, &500, &None);
     client.refund_escrow(&sender, &936u64);
-    let result = client.try_raise_dispute(&sender, &936u64);
+    let result = client.try_raise_dispute(&dispute, &936u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Refunded"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Refunded"),
     }
 
     // Split state
     mint(&env, &token, &sender, 500);
     client.create_escrow(&sender, &recipient, &driver, &937u64, &token, &500, &None);
-    client.raise_dispute(&sender, &937u64);
+    client.raise_dispute(&dispute, &937u64);
     client.resolve_dispute_split(&admin, &937u64, &5000);
-    let result = client.try_raise_dispute(&sender, &937u64);
+    let result = client.try_raise_dispute(&dispute, &937u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Split"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Split"),
     }
 }
 
@@ -4093,9 +4502,10 @@ fn test_raise_dispute_rejects_terminal_states() {
 /// Holdback.
 #[test]
 fn test_raise_dispute_from_holdback_unauthorized_rejected() {
-    let (env, contract_id, _token, _admin, _sender, _recipient, _driver) =
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
         setup_holdback_escrow(938, 500);
     let client = EscrowContractClient::new(&env, &contract_id);
+    new_dispute_contract(&env, &client, &admin);
     let attacker = Address::generate(&env);
 
     let result = client.try_raise_dispute(&attacker, &938u64);
@@ -4112,18 +4522,19 @@ fn test_raise_dispute_from_holdback_unauthorized_rejected() {
 /// which pinned the broken behaviour.
 #[test]
 fn test_raise_dispute_on_holdback_escrow_now_succeeds() {
-    let (env, contract_id, _token, _admin, sender, recipient, driver) =
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
         setup_holdback_escrow(939, 500);
     let client = EscrowContractClient::new(&env, &contract_id);
 
-    // sender can dispute
-    client.raise_dispute(&sender, &939u64);
+    // The dispute contract can dispute
+    let dispute = new_dispute_contract(&env, &client, &admin);
+    client.raise_dispute(&dispute, &939u64);
     assert_eq!(client.get_escrow(&939u64).status, EscrowStatus::Paused);
 
-    // Once paused, the other parties may no longer raise again (already Paused,
-    // not Locked/Holdback), but the initial dispute is recorded.
+    // Once paused, a repeat raise is rejected (already Paused, not
+    // Locked/Holdback), but the initial dispute is recorded.
     let record = client.get_escrow(&939u64);
-    assert_eq!(record.disputed_by, Some(sender));
+    assert_eq!(record.disputed_by, Some(dispute));
 }
 
 /// End-to-end: freeze_funds from dispute_resolution_contract is a safe no-op
@@ -4132,22 +4543,21 @@ fn test_raise_dispute_on_holdback_escrow_now_succeeds() {
 /// harmless.  See issue #193, "Confirm the ordering" note.
 #[test]
 fn test_freeze_funds_is_noop_on_already_paused_escrow() {
-    let (env, contract_id, _token, admin, sender, _recipient, _driver) =
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
         setup_holdback_escrow(940, 500);
     let client = EscrowContractClient::new(&env, &contract_id);
     let dispute_contract = Address::generate(&env);
     client.set_dispute_resolution_contract(&admin, &dispute_contract);
 
     // raise_dispute transitions Holdback → Paused and sets disputed_by.
-    client.raise_dispute(&sender, &940u64);
+    client.raise_dispute(&dispute_contract, &940u64);
     let after_raise = client.get_escrow(&940u64);
     assert_eq!(after_raise.status, EscrowStatus::Paused);
     let disputed_at_after_raise = after_raise.disputed_at;
 
     // Advance ledger time so a subsequent freeze_funds would produce a
     // different disputed_at if it were not a no-op.
-    env.ledger()
-        .set_timestamp(env.ledger().timestamp() + 60);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 60);
 
     // freeze_funds must be a no-op: status stays Paused, disputed_at unchanged.
     client.freeze_funds(&dispute_contract, &940u64);
@@ -4155,7 +4565,235 @@ fn test_freeze_funds_is_noop_on_already_paused_escrow() {
     assert_eq!(after_freeze.status, EscrowStatus::Paused);
     assert_eq!(after_freeze.disputed_at, disputed_at_after_raise);
     // disputed_by is set by raise_dispute and must not be cleared by freeze_funds.
-    assert_eq!(after_freeze.disputed_by, Some(sender));
+    assert_eq!(after_freeze.disputed_by, Some(dispute_contract));
+}
+
+/// Issue #468: wires the four real contracts together in the configuration a
+/// production deployment uses, with a registered driver and a funded sender.
+///
+/// Returns `(env, delivery_id, delivery_addr, escrow_addr, dispute_addr,
+/// identity_addr, token, admin, sender, recipient, driver)` with the delivery
+/// created and a driver assigned, but the escrow still `Locked`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn setup_wired_protocol(
+    amount: i128,
+) -> (
+    Env,
+    DeliveryId,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+    Address,
+) {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+
+    let delivery_addr = env.register(delivery_contract::DeliveryContract, ());
+    let escrow_addr = env.register(EscrowContract, ());
+    let dispute_addr = env.register(dispute_resolution_contract::DisputeResolutionContract, ());
+    let identity_addr = env.register(identity_reputation_contract::IdentityReputationContract, ());
+
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_addr);
+    let escrow_client = EscrowContractClient::new(&env, &escrow_addr);
+    let dispute_client =
+        dispute_resolution_contract::DisputeResolutionContractClient::new(&env, &dispute_addr);
+    let identity_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_addr);
+
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    escrow_client.init(&admin, &token, &0);
+    escrow_client.set_dispute_resolution_contract(&admin, &dispute_addr);
+    // Issue #466: `mark_holdback_escrow` is restricted to the configured
+    // `delivery_contract`, so the escrow's peer must be wired as well.
+    escrow_client.set_delivery_contract(&admin, &delivery_addr);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    escrow_client.confirm_delivery_contract();
+    delivery_client.init(&admin, &escrow_addr);
+    // Issue #444: delivery::raise_dispute only accepts the dispute contract.
+    delivery_client.set_dispute_resolution_contract(&admin, &dispute_addr);
+    // Only the delivery and dispute contracts are on the identity contract's
+    // reputation allowlist — the escrow contract deliberately is not (Issue #468).
+    identity_client.init(&admin, &delivery_addr, &dispute_addr);
+    delivery_client.set_identity_reputation_contract(&admin, &identity_addr);
+    dispute_client.init(&admin, &delivery_addr, &escrow_addr, &86400, &604800);
+    dispute_client.set_identity_reputation_contract(&admin, &identity_addr);
+
+    identity_client.register_driver(&driver);
+    mint(&env, &token, &sender, amount);
+
+    let metadata = shared_types::DeliveryMetadata {
+        delivery_id: 0,
+        origin: soroban_sdk::String::from_str(&env, "Origin"),
+        destination: soroban_sdk::String::from_str(&env, "Destination"),
+        cargo_description: shared_types::CargoDescriptor {
+            weight_grams: 500,
+            category: shared_types::CargoCategory::Electronics,
+            fragile: false,
+        },
+        created_at: env.ledger().timestamp(),
+        estimated_delivery: env.ledger().timestamp() + 3600,
+    };
+
+    let delivery_id = delivery_client.create_delivery(&sender, &recipient, &metadata);
+    escrow_client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &u64::from(delivery_id),
+        &token,
+        &amount,
+        &None,
+    );
+    delivery_client.assign_driver(&admin, &delivery_id, &driver);
+
+    (
+        env,
+        delivery_id,
+        delivery_addr,
+        escrow_addr,
+        dispute_addr,
+        identity_addr,
+        token,
+        admin,
+        sender,
+        recipient,
+        driver,
+    )
+}
+
+/// Issue #468: refunding a `Holdback` escrow used to be guaranteed to panic.
+///
+/// Once the recipient confirms delivery the escrow sits in `Holdback` and the
+/// driver has been credited reputation. `refund_escrow` tried to reverse that
+/// credit by calling `identity_reputation_contract::decrease_reputation`
+/// itself, but the escrow contract is not on the identity contract's
+/// `AuthorizedContract` allowlist (only the delivery and dispute contracts are),
+/// so the cross-call reverted with `Unauthorized` and permanently locked the
+/// escrow funds: the sender could never be refunded and the driver kept
+/// reputation for a delivery they were never paid for.
+///
+/// Reputation adjustments now live exclusively in
+/// `dispute_resolution_contract`, which *is* on the allowlist and already
+/// applies the penalty on the arbitration path. The direct admin refund out of
+/// `Holdback` therefore settles the funds without reverting.
+///
+/// The escrow transitions are driven directly (as `delivery_contract::
+/// confirm_delivery` and `increase_reputation` do internally) rather than
+/// through the delivery contract, because that path re-enters the delivery
+/// contract from inside a delivery frame — a pre-existing reentrancy
+/// limitation unrelated to this issue.
+#[test]
+fn test_refund_from_holdback_no_longer_panics() {
+    let (
+        env,
+        delivery_id,
+        delivery_addr,
+        escrow_addr,
+        _dispute_addr,
+        identity_addr,
+        token,
+        admin,
+        sender,
+        _recipient,
+        driver,
+    ) = setup_wired_protocol(1000);
+
+    let escrow_client = EscrowContractClient::new(&env, &escrow_addr);
+    let identity_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_addr);
+
+    // Precondition: the escrow contract is not allowed to mutate reputation,
+    // which is exactly why its own cross-call used to revert.
+    assert!(!identity_client.is_authorized_contract(&escrow_addr));
+
+    // Replicate what `delivery_contract::confirm_delivery` does: move the
+    // escrow into `Holdback` and credit the driver.
+    escrow_client.mark_holdback_escrow(&delivery_addr, &u64::from(delivery_id));
+    identity_client.increase_reputation(&delivery_addr, &driver, &1u64, &500u32, &false);
+
+    assert_eq!(
+        escrow_client.get_escrow(&u64::from(delivery_id)).status,
+        EscrowStatus::Holdback
+    );
+    let credited = identity_client.get_driver_profile(&driver).reputation_score;
+    assert!(credited > 50, "confirmation must credit the driver");
+
+    // The admin arbitration path out of `Holdback`. Before the fix this reverted
+    // with `Unauthorized` from inside `decrease_reputation`, permanently locking
+    // the escrow funds.
+    escrow_client.refund_escrow(&admin, &u64::from(delivery_id));
+
+    assert_eq!(
+        escrow_client.get_escrow(&u64::from(delivery_id)).status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(balance(&env, &token, &sender), 1000);
+    assert_eq!(balance(&env, &token, &escrow_addr), 0);
+    assert_eq!(balance(&env, &token, &driver), 0);
+    assert_eq!(escrow_client.get_total_locked(&token), 0);
+
+    // No unauthorized reputation mutation is attempted from this contract; the
+    // dispute contract owns that adjustment and applies it on the arbitration
+    // path (covered by the dispute contract's own tests).
+    assert_eq!(
+        identity_client.get_driver_profile(&driver).reputation_score,
+        credited
+    );
+}
+
+/// Non-regression: the sender's unilateral refund from `Locked` (the
+/// `delivery_contract::cancel_delivery` path) is untouched.
+#[test]
+fn test_refund_from_locked_by_sender_still_works() {
+    let (
+        env,
+        delivery_id,
+        _delivery_addr,
+        escrow_addr,
+        _dispute_addr,
+        identity_addr,
+        token,
+        _admin,
+        sender,
+        _recipient,
+        driver,
+    ) = setup_wired_protocol(1000);
+
+    let escrow_client = EscrowContractClient::new(&env, &escrow_addr);
+    let identity_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_addr);
+
+    let score_before = identity_client.get_driver_profile(&driver).reputation_score;
+    assert_eq!(
+        escrow_client.get_escrow(&u64::from(delivery_id)).status,
+        EscrowStatus::Locked
+    );
+
+    escrow_client.refund_escrow(&sender, &u64::from(delivery_id));
+
+    assert_eq!(
+        escrow_client.get_escrow(&u64::from(delivery_id)).status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(balance(&env, &token, &sender), 1000);
+    assert_eq!(
+        identity_client.get_driver_profile(&driver).reputation_score,
+        score_before
+    );
 }
 
 /// Integration: full confirm_delivery → dispute_resolution_contract::raise_dispute
@@ -4173,18 +4811,18 @@ fn test_post_delivery_dispute_end_to_end() {
 
     let delivery_contract_id = env.register(delivery_contract::DeliveryContract, ());
     let escrow_contract_id = env.register(EscrowContract, ());
-    let dispute_resolution_id = env.register(
-        dispute_resolution_contract::DisputeResolutionContract,
-        (),
-    );
+    let dispute_resolution_id =
+        env.register(dispute_resolution_contract::DisputeResolutionContract, ());
     let identity_contract_id =
         env.register(identity_reputation_contract::IdentityReputationContract, ());
 
     let delivery_client =
         delivery_contract::DeliveryContractClient::new(&env, &delivery_contract_id);
     let escrow_client = EscrowContractClient::new(&env, &escrow_contract_id);
-    let dispute_client =
-        dispute_resolution_contract::DisputeResolutionContractClient::new(&env, &dispute_resolution_id);
+    let dispute_client = dispute_resolution_contract::DisputeResolutionContractClient::new(
+        &env,
+        &dispute_resolution_id,
+    );
     let identity_client = identity_reputation_contract::IdentityReputationContractClient::new(
         &env,
         &identity_contract_id,
@@ -4196,6 +4834,8 @@ fn test_post_delivery_dispute_end_to_end() {
     escrow_client.init(&admin, &token, &0);
     escrow_client.set_dispute_resolution_contract(&admin, &dispute_resolution_id);
     delivery_client.init(&admin, &escrow_contract_id);
+    // Issue #444: delivery::raise_dispute only accepts the dispute contract.
+    delivery_client.set_dispute_resolution_contract(&admin, &dispute_resolution_id);
     identity_client.init(&admin, &delivery_contract_id, &dispute_resolution_id);
     delivery_client.set_identity_reputation_contract(&admin, &identity_contract_id);
     dispute_client.init(
@@ -4252,7 +4892,10 @@ fn test_post_delivery_dispute_end_to_end() {
         EscrowStatus::Paused
     );
     let delivery_record = delivery_client.get_delivery(&delivery_id);
-    assert_eq!(delivery_record.status, delivery_contract::DeliveryStatus::Disputed);
+    assert_eq!(
+        delivery_record.status,
+        delivery_contract::DeliveryStatus::Disputed
+    );
 
     // The dispute can be resolved through the existing admin path.
     dispute_client.resolve_dispute_refund_sender(&admin, &delivery_id);
@@ -4271,7 +4914,6 @@ fn test_post_delivery_dispute_end_to_end() {
     );
 }
 
-
 /// Test that resolve_dispute_split succeeds when called from the dispute
 /// resolution contract (after it has been set via set_dispute_resolution_contract).
 /// This validates the fix for the authorization issue where force_resolve_dispute
@@ -4282,7 +4924,7 @@ fn test_resolve_dispute_split_accepts_dispute_resolution_contract_caller() {
     let client = EscrowContractClient::new(&env, &contract_id);
 
     let admin = Address::generate(&env);
-    let dispute_contract = Address::generate(&env);
+    let dispute = Address::generate(&env);
     let sender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let driver = Address::generate(&env);
@@ -4290,11 +4932,11 @@ fn test_resolve_dispute_split_accepts_dispute_resolution_contract_caller() {
     let token = setup_token(&env, &token_admin);
 
     client.init(&admin, &token, &0);
-    client.set_dispute_resolution_contract(&admin, &dispute_contract);
+    client.set_dispute_resolution_contract(&admin, &dispute);
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &500u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &500u64);
+    client.raise_dispute(&dispute, &500u64);
 
     // Verify escrow is Paused after dispute
     let record = client.get_escrow(&500u64);
@@ -4302,7 +4944,7 @@ fn test_resolve_dispute_split_accepts_dispute_resolution_contract_caller() {
 
     // Call resolve_dispute_split as the dispute resolution contract
     // (simulating what force_resolve_dispute does)
-    client.resolve_dispute_split(&dispute_contract, &500u64, &5000);
+    client.resolve_dispute_split(&dispute, &500u64, &5000);
 
     // Verify the split was successful: 50% to sender, 50% to driver
     let record = client.get_escrow(&500u64);
@@ -4331,7 +4973,7 @@ fn test_resolve_dispute_split_requires_admin_when_no_dispute_contract() {
     mint(&env, &token, &sender, 1000);
 
     client.create_escrow(&sender, &recipient, &driver, &501u64, &token, &1000, &None);
-    client.raise_dispute(&sender, &501u64);
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &501u64);
 
     // Try to call resolve_dispute_split as a non-admin
     let attacker = Address::generate(&env);
@@ -4356,10 +4998,33 @@ fn test_clear_fleet_management_contract_reverts_to_none() {
 
     client.init(&admin, &token, &0);
     client.set_fleet_management_contract(&admin, &fleet_contract);
-    assert_eq!(client.get_fleet_management_contract(), Some(fleet_contract));
+    assert_eq!(
+        client.get_fleet_management_contract(),
+        Some(fleet_contract)
+    );
 
     client.clear_fleet_management_contract(&admin);
     assert_eq!(client.get_fleet_management_contract(), None);
+}
+
+#[test]
+fn test_clear_fleet_management_contract_emits_audit_event() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    client.clear_fleet_management_contract(&admin);
+
+    let (topics, data) = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic, Symbol::new(&env, "fleet_management_contract_cleared"));
+    assert_eq!(
+        data,
+        (admin, env.ledger().timestamp()).into_val(&env)
+    );
 }
 
 #[test]
@@ -4401,7 +5066,10 @@ fn test_clear_fleet_management_contract_non_admin_rejected() {
     }
 
     // The configured address is untouched by the rejected call.
-    assert_eq!(client.get_fleet_management_contract(), Some(fleet_contract));
+    assert_eq!(
+        client.get_fleet_management_contract(),
+        Some(fleet_contract)
+    );
 }
 
 #[test]
@@ -4483,7 +5151,15 @@ fn test_escrow_refunded_event_shape_matches_across_emitters() {
 
     client_a.init(&admin_a, &token_a, &0);
     mint(&env_a, &token_a, &sender_a, 1000);
-    client_a.create_escrow(&sender_a, &recipient_a, &driver_a, &700u64, &token_a, &1000, &None);
+    client_a.create_escrow(
+        &sender_a,
+        &recipient_a,
+        &driver_a,
+        &700u64,
+        &token_a,
+        &1000,
+        &None,
+    );
     client_a.refund_escrow(&sender_a, &700u64);
 
     // Verify refund_escrow leaves the correct on-chain state.
@@ -4504,10 +5180,20 @@ fn test_escrow_refunded_event_shape_matches_across_emitters() {
 
     client_b.init(&admin_b, &token_b, &0);
     mint(&env_b, &token_b, &sender_b, 1000);
-    client_b.create_escrow(&sender_b, &recipient_b, &driver_b, &701u64, &token_b, &1000, &None);
+    client_b.create_escrow(
+        &sender_b,
+        &recipient_b,
+        &driver_b,
+        &701u64,
+        &token_b,
+        &1000,
+        &None,
+    );
 
     // Advance time past the 30-day expiry.
-    env_b.ledger().set_timestamp(env_b.ledger().timestamp() + 31 * 24 * 60 * 60);
+    env_b
+        .ledger()
+        .set_timestamp(env_b.ledger().timestamp() + 31 * 24 * 60 * 60);
     client_b.reclaim_expired_escrow(&701u64);
 
     // Verify reclaim_expired_escrow leaves the same on-chain state as refund_escrow.
@@ -4539,15 +5225,27 @@ fn test_reclaim_expired_escrow_event_carries_correct_fields() {
 
     client.init(&admin, &token, &0);
     mint(&env, &token, &sender, AMOUNT);
-    client.create_escrow(&sender, &recipient, &driver, &DELIVERY_ID, &token, &AMOUNT, &None);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
 
-    env.ledger().set_timestamp(env.ledger().timestamp() + 31 * 24 * 60 * 60);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 31 * 24 * 60 * 60);
     client.reclaim_expired_escrow(&DELIVERY_ID);
 
     // Confirm funds returned to sender and escrow marked Refunded.
     assert_eq!(balance(&env, &token, &sender), AMOUNT);
     assert_eq!(balance(&env, &token, &contract_id), 0);
-    assert_eq!(client.get_escrow(&DELIVERY_ID).status, EscrowStatus::Refunded);
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Refunded
+    );
 }
 
 /// `refund_escrow` emits the typed `EscrowRefundedEvent` with correct field
@@ -4568,12 +5266,23 @@ fn test_refund_escrow_event_carries_correct_fields() {
 
     client.init(&admin, &token, &0);
     mint(&env, &token, &sender, AMOUNT);
-    client.create_escrow(&sender, &recipient, &driver, &DELIVERY_ID, &token, &AMOUNT, &None);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
     client.refund_escrow(&sender, &DELIVERY_ID);
 
     assert_eq!(balance(&env, &token, &sender), AMOUNT);
     assert_eq!(balance(&env, &token, &contract_id), 0);
-    assert_eq!(client.get_escrow(&DELIVERY_ID).status, EscrowStatus::Refunded);
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Refunded
+    );
 }
 
 /// `release_escrow` and `release_holdback_escrow` must produce the same
@@ -4596,12 +5305,20 @@ fn test_escrow_released_event_shape_matches_across_emitters() {
 
     client_a.init(&admin_a, &token_a, &FEE_BPS);
     mint(&env_a, &token_a, &sender_a, AMOUNT);
-    client_a.create_escrow(&sender_a, &recipient_a, &driver_a, &800u64, &token_a, &AMOUNT, &None);
+    client_a.create_escrow(
+        &sender_a,
+        &recipient_a,
+        &driver_a,
+        &800u64,
+        &token_a,
+        &AMOUNT,
+        &None,
+    );
     client_a.release_escrow(&recipient_a, &800u64);
 
     let record_a = client_a.get_escrow(&800u64);
     assert_eq!(record_a.status, EscrowStatus::Released);
-    assert_eq!(balance(&env_a, &token_a, &driver_a), 950);  // AMOUNT - 5% fee
+    assert_eq!(balance(&env_a, &token_a, &driver_a), 950); // AMOUNT - 5% fee
     assert_eq!(balance(&env_a, &token_a, &admin_a), 50);
 
     // --- release_holdback_escrow path (Holdback → Released) ---
@@ -4612,13 +5329,27 @@ fn test_escrow_released_event_shape_matches_across_emitters() {
     let sender_b = Address::generate(&env_b);
     let recipient_b = Address::generate(&env_b);
     let driver_b = Address::generate(&env_b);
+    let delivery_contract_b = Address::generate(&env_b);
     let token_admin_b = Address::generate(&env_b);
     let token_b = setup_token(&env_b, &token_admin_b);
 
     client_b.init(&admin_b, &token_b, &FEE_BPS);
     mint(&env_b, &token_b, &sender_b, AMOUNT);
-    client_b.create_escrow(&sender_b, &recipient_b, &driver_b, &801u64, &token_b, &AMOUNT, &None);
-    client_b.mark_holdback_escrow(&recipient_b, &801u64);
+    client_b.create_escrow(
+        &sender_b,
+        &recipient_b,
+        &driver_b,
+        &801u64,
+        &token_b,
+        &AMOUNT,
+        &None,
+    );
+    client_b.set_delivery_contract(&admin_b, &delivery_contract_b);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client_b.confirm_delivery_contract();
+    client_b.mark_holdback_escrow(&delivery_contract_b, &801u64);
     client_b.release_holdback_escrow(&recipient_b, &801u64);
 
     let record_b = client_b.get_escrow(&801u64);
@@ -4643,6 +5374,7 @@ fn test_release_holdback_escrow_event_carries_correct_fields() {
     let sender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let driver = Address::generate(&env);
+    let delivery_contract = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token = setup_token(&env, &token_admin);
     const AMOUNT: i128 = 1200;
@@ -4650,13 +5382,29 @@ fn test_release_holdback_escrow_event_carries_correct_fields() {
 
     client.init(&admin, &token, &500); // 5% fee
     mint(&env, &token, &sender, AMOUNT);
-    client.create_escrow(&sender, &recipient, &driver, &DELIVERY_ID, &token, &AMOUNT, &None);
-    client.mark_holdback_escrow(&recipient, &DELIVERY_ID);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &DELIVERY_ID);
     client.release_holdback_escrow(&recipient, &DELIVERY_ID);
 
-    assert_eq!(client.get_escrow(&DELIVERY_ID).status, EscrowStatus::Released);
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Released
+    );
     assert_eq!(balance(&env, &token, &driver), 1140); // 1200 - 5% = 1140
-    assert_eq!(balance(&env, &token, &admin), 60);    // 5% of 1200
+    assert_eq!(balance(&env, &token, &admin), 60); // 5% of 1200
     assert_eq!(balance(&env, &token, &contract_id), 0);
 }
 
@@ -4678,12 +5426,23 @@ fn test_release_escrow_event_carries_correct_fields() {
 
     client.init(&admin, &token, &500); // 5% fee
     mint(&env, &token, &sender, AMOUNT);
-    client.create_escrow(&sender, &recipient, &driver, &DELIVERY_ID, &token, &AMOUNT, &None);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
     client.release_escrow(&recipient, &DELIVERY_ID);
 
-    assert_eq!(client.get_escrow(&DELIVERY_ID).status, EscrowStatus::Released);
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Released
+    );
     assert_eq!(balance(&env, &token, &driver), 1140); // 1200 - 5% = 1140
-    assert_eq!(balance(&env, &token, &admin), 60);    // 5% of 1200
+    assert_eq!(balance(&env, &token, &admin), 60); // 5% of 1200
     assert_eq!(balance(&env, &token, &contract_id), 0);
 }
 
@@ -4838,7 +5597,7 @@ fn test_existing_instance_writers_still_extend_ttl() {
 // ── Issue #294: freeze_funds terminal-state regression tests ─────────────────
 //
 // Acceptance criteria (issue #294):
-//   • freeze_funds rejects Released, Refunded, Split with EscrowError::InvalidState
+//   • freeze_funds rejects Released, Refunded, Split with FaniLabError::InvalidState
 //   • Already-Paused is a safe no-op (documented decision)
 //   • Freezing Locked / Holdback still works as before
 //
@@ -4846,7 +5605,7 @@ fn test_existing_instance_writers_still_extend_ttl() {
 // and test_freeze_funds_unauthorized_caller_rejected) are the originals and remain
 // unchanged above.
 
-/// freeze_funds on a Released escrow → typed EscrowError::InvalidState.
+/// freeze_funds on a Released escrow → typed FaniLabError::InvalidState.
 /// Without the fix this would silently succeed (return ()) instead.
 #[test]
 fn test_freeze_funds_rejects_released_escrow() {
@@ -4871,14 +5630,14 @@ fn test_freeze_funds_rejects_released_escrow() {
 
     let result = client.try_freeze_funds(&dispute_contract, &2940u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Released escrow"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Released escrow"),
     }
     // State must not have changed
     assert_eq!(client.get_escrow(&2940u64).status, EscrowStatus::Released);
 }
 
-/// freeze_funds on a Refunded escrow → typed EscrowError::InvalidState.
+/// freeze_funds on a Refunded escrow → typed FaniLabError::InvalidState.
 #[test]
 fn test_freeze_funds_rejects_refunded_escrow() {
     let (env, contract_id) = setup_env();
@@ -4902,13 +5661,13 @@ fn test_freeze_funds_rejects_refunded_escrow() {
 
     let result = client.try_freeze_funds(&dispute_contract, &2941u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Refunded escrow"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Refunded escrow"),
     }
     assert_eq!(client.get_escrow(&2941u64).status, EscrowStatus::Refunded);
 }
 
-/// freeze_funds on a Split escrow → typed EscrowError::InvalidState.
+/// freeze_funds on a Split escrow → typed FaniLabError::InvalidState.
 #[test]
 fn test_freeze_funds_rejects_split_escrow() {
     let (env, contract_id) = setup_env();
@@ -4933,8 +5692,8 @@ fn test_freeze_funds_rejects_split_escrow() {
 
     let result = client.try_freeze_funds(&dispute_contract, &2942u64);
     match result {
-        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
-        _ => panic!("Expected EscrowError::InvalidState for Split escrow"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for Split escrow"),
     }
     assert_eq!(client.get_escrow(&2942u64).status, EscrowStatus::Split);
 }
@@ -5004,12 +5763,18 @@ fn test_freeze_funds_holdback_escrow_succeeds() {
     let token_admin = Address::generate(&env);
     let token = setup_token(&env, &token_admin);
     let dispute_contract = Address::generate(&env);
+    let delivery_contract = Address::generate(&env);
 
     client.init(&admin, &token, &0);
     client.set_dispute_resolution_contract(&admin, &dispute_contract);
     mint(&env, &token, &sender, 1000);
     client.create_escrow(&sender, &recipient, &driver, &2945u64, &token, &1000, &None);
-    client.mark_holdback_escrow(&recipient, &2945u64);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &2945u64);
     assert_eq!(client.get_escrow(&2945u64).status, EscrowStatus::Holdback);
 
     client.freeze_funds(&dispute_contract, &2945u64);
@@ -5066,15 +5831,17 @@ fn test_create_escrow_rejects_nonexistent_delivery_when_configured() {
     client.init(&admin, &token, &0);
     // Point escrow → delivery contract: verification is now active
     client.set_delivery_contract(&admin, &delivery_id_raw);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
     // DO NOT create a delivery record: delivery_id 9990 does not exist
-    delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw)
-        .init(&admin, &escrow_id);
+    delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw).init(&admin, &escrow_id);
     mint(&env, &token, &sender, 1000);
 
     // Expect a panic from the delivery contract's DeliveryNotFound
-    let result = client.try_create_escrow(
-        &sender, &recipient, &driver, &9990u64, &token, &1000, &None,
-    );
+    let result =
+        client.try_create_escrow(&sender, &recipient, &driver, &9990u64, &token, &1000, &None);
     assert!(result.is_err(), "Expected error for nonexistent delivery");
 }
 
@@ -5089,8 +5856,7 @@ fn test_create_escrow_rejects_mismatched_recipient() {
     let escrow_id = env.register(EscrowContract, ());
     let delivery_id_raw = env.register(delivery_contract::DeliveryContract, ());
     let client = EscrowContractClient::new(&env, &escrow_id);
-    let delivery_client =
-        delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
 
     let admin = Address::generate(&env);
     let sender = Address::generate(&env);
@@ -5103,13 +5869,14 @@ fn test_create_escrow_rejects_mismatched_recipient() {
     client.init(&admin, &token, &0);
     delivery_client.init(&admin, &escrow_id);
     client.set_delivery_contract(&admin, &delivery_id_raw);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
 
     // Create a delivery with real_recipient
-    let did = delivery_client.create_delivery(
-        &sender,
-        &real_recipient,
-        &make_delivery_metadata(&env, 0),
-    );
+    let did =
+        delivery_client.create_delivery(&sender, &real_recipient, &make_delivery_metadata(&env, 0));
     mint(&env, &token, &sender, 1000);
 
     // Try to fund with wrong_recipient — must be rejected
@@ -5138,11 +5905,9 @@ fn test_create_escrow_rejects_mismatched_driver_when_assigned() {
 
     let escrow_id = env.register(EscrowContract, ());
     let delivery_id_raw = env.register(delivery_contract::DeliveryContract, ());
-    let identity_id =
-        env.register(identity_reputation_contract::IdentityReputationContract, ());
+    let identity_id = env.register(identity_reputation_contract::IdentityReputationContract, ());
     let client = EscrowContractClient::new(&env, &escrow_id);
-    let delivery_client =
-        delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
     let identity_client =
         identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_id);
 
@@ -5159,13 +5924,14 @@ fn test_create_escrow_rejects_mismatched_driver_when_assigned() {
     identity_client.init(&admin, &delivery_id_raw, &Address::generate(&env));
     delivery_client.set_identity_reputation_contract(&admin, &identity_id);
     client.set_delivery_contract(&admin, &delivery_id_raw);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
 
     identity_client.register_driver(&real_driver);
-    let did = delivery_client.create_delivery(
-        &sender,
-        &recipient,
-        &make_delivery_metadata(&env, 0),
-    );
+    let did =
+        delivery_client.create_delivery(&sender, &recipient, &make_delivery_metadata(&env, 0));
     delivery_client.assign_driver(&admin, &did, &real_driver);
     mint(&env, &token, &sender, 1000);
 
@@ -5196,8 +5962,7 @@ fn test_create_escrow_allows_unassigned_driver() {
     let escrow_id = env.register(EscrowContract, ());
     let delivery_id_raw = env.register(delivery_contract::DeliveryContract, ());
     let client = EscrowContractClient::new(&env, &escrow_id);
-    let delivery_client =
-        delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
 
     let admin = Address::generate(&env);
     let sender = Address::generate(&env);
@@ -5209,13 +5974,14 @@ fn test_create_escrow_allows_unassigned_driver() {
     client.init(&admin, &token, &0);
     delivery_client.init(&admin, &escrow_id);
     client.set_delivery_contract(&admin, &delivery_id_raw);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
 
     // Create delivery with no driver assigned yet
-    let did = delivery_client.create_delivery(
-        &sender,
-        &recipient,
-        &make_delivery_metadata(&env, 0),
-    );
+    let did =
+        delivery_client.create_delivery(&sender, &recipient, &make_delivery_metadata(&env, 0));
     mint(&env, &token, &sender, 1000);
 
     // Must succeed even though the driver supplied may differ from what's on the delivery
@@ -5292,11 +6058,9 @@ fn test_create_escrow_happy_path_with_delivery_contract_configured() {
 
     let escrow_id = env.register(EscrowContract, ());
     let delivery_id_raw = env.register(delivery_contract::DeliveryContract, ());
-    let identity_id =
-        env.register(identity_reputation_contract::IdentityReputationContract, ());
+    let identity_id = env.register(identity_reputation_contract::IdentityReputationContract, ());
     let client = EscrowContractClient::new(&env, &escrow_id);
-    let delivery_client =
-        delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_id_raw);
     let identity_client =
         identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_id);
 
@@ -5312,13 +6076,14 @@ fn test_create_escrow_happy_path_with_delivery_contract_configured() {
     identity_client.init(&admin, &delivery_id_raw, &Address::generate(&env));
     delivery_client.set_identity_reputation_contract(&admin, &identity_id);
     client.set_delivery_contract(&admin, &delivery_id_raw);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
 
     identity_client.register_driver(&driver);
-    let did = delivery_client.create_delivery(
-        &sender,
-        &recipient,
-        &make_delivery_metadata(&env, 0),
-    );
+    let did =
+        delivery_client.create_delivery(&sender, &recipient, &make_delivery_metadata(&env, 0));
     // Assign driver before creating the escrow so the driver check is exercised
     delivery_client.assign_driver(&admin, &did, &driver);
     mint(&env, &token, &sender, 5000);
@@ -5338,4 +6103,1293 @@ fn test_create_escrow_happy_path_with_delivery_contract_configured() {
     assert_eq!(record.recipient, recipient);
     assert_eq!(record.driver, driver);
     assert_eq!(record.amount, 5000);
+}
+
+// ── Issue #301: comprehensive create_escrows_batch coverage ──────────────────
+//
+// The following tests cover the core contract of create_escrows_batch:
+// correct records written, count returned, tokens transferred, secondary
+// indexes populated, batch-size limit enforced, and duplicate rejection.
+
+/// A batch of 3 creates exactly 3 escrow records with the correct fields.
+#[test]
+fn test_batch_creates_correct_escrow_records() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver_a = Address::generate(&env);
+    let driver_b = Address::generate(&env);
+    let driver_c = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 6000);
+
+    let ts_before = env.ledger().timestamp();
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((1001u64, driver_a.clone(), 1000i128, None));
+    escrow_list.push_back((1002u64, driver_b.clone(), 2000i128, None));
+    escrow_list.push_back((1003u64, driver_c.clone(), 3000i128, None));
+
+    let count = client.create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+    assert_eq!(count, 3, "returned count must equal batch length");
+
+    for (id, drv, amt) in [
+        (1001u64, &driver_a, 1000i128),
+        (1002u64, &driver_b, 2000i128),
+        (1003u64, &driver_c, 3000i128),
+    ] {
+        let r = client.get_escrow(&id);
+        assert_eq!(r.delivery_id, id);
+        assert_eq!(r.sender, sender);
+        assert_eq!(r.recipient, recipient);
+        assert_eq!(r.driver, *drv);
+        assert_eq!(r.token, token);
+        assert_eq!(r.amount, amt);
+        assert_eq!(r.status, EscrowStatus::Locked);
+        // created_at must be the ledger timestamp at call time
+        assert!(r.created_at >= ts_before);
+        // expires_at must be set to created_at + 30 days
+        let expected_expires = r.created_at + 30 * 24 * 60 * 60;
+        assert_eq!(r.expires_at, Some(expected_expires));
+    }
+}
+
+/// The returned count matches the number of items in the input list.
+#[test]
+fn test_batch_returned_count_matches_input() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 5000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((2001u64, driver.clone(), 1000i128, None));
+    escrow_list.push_back((2002u64, driver.clone(), 2000i128, None));
+    escrow_list.push_back((2003u64, driver.clone(), 2000i128, None));
+
+    assert_eq!(
+        client.create_escrows_batch(&sender, &recipient, &token, &escrow_list),
+        3
+    );
+}
+
+/// Sender's token balance decreases by the sum of all escrow amounts.
+#[test]
+fn test_batch_sender_balance_decreases_by_total() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 9000);
+
+    assert_eq!(balance(&env, &token, &sender), 9000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((3001u64, driver.clone(), 2000i128, None));
+    escrow_list.push_back((3002u64, driver.clone(), 3000i128, None));
+    escrow_list.push_back((3003u64, driver.clone(), 4000i128, None));
+
+    client.create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+
+    // All 9000 should now be in the contract
+    assert_eq!(balance(&env, &token, &sender), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 9000);
+}
+
+/// All three secondary indexes (sender=0, recipient=1, driver=2) are populated
+/// for every element in the batch.
+#[test]
+fn test_batch_all_three_indexes_populated() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver_a = Address::generate(&env);
+    let driver_b = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 3000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((4001u64, driver_a.clone(), 1000i128, None));
+    escrow_list.push_back((4002u64, driver_b.clone(), 1000i128, None));
+    escrow_list.push_back((4003u64, driver_a.clone(), 1000i128, None));
+
+    client.create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+
+    // Sender index: all 3 delivery IDs (insertion order)
+    let sender_idx = client.get_escrows_by_sender(&sender);
+    assert_eq!(sender_idx.len(), 3);
+    assert_eq!(sender_idx.get(0), Some(4001u64));
+    assert_eq!(sender_idx.get(1), Some(4002u64));
+    assert_eq!(sender_idx.get(2), Some(4003u64));
+
+    // Recipient index: all 3 delivery IDs (insertion order)
+    let recip_idx = client.get_escrows_by_recipient(&recipient);
+    assert_eq!(recip_idx.len(), 3);
+    assert_eq!(recip_idx.get(0), Some(4001u64));
+    assert_eq!(recip_idx.get(1), Some(4002u64));
+    assert_eq!(recip_idx.get(2), Some(4003u64));
+
+    // Driver A index: deliveries 4001 (first) and 4003 (third)
+    let driver_a_idx = client.get_escrows_by_driver(&driver_a);
+    assert_eq!(driver_a_idx.len(), 2);
+    assert_eq!(driver_a_idx.get(0), Some(4001u64));
+    assert_eq!(driver_a_idx.get(1), Some(4003u64));
+
+    // Driver B index: delivery 4002 only
+    let driver_b_idx = client.get_escrows_by_driver(&driver_b);
+    assert_eq!(driver_b_idx.len(), 1);
+    assert_eq!(driver_b_idx.get(0), Some(4002u64));
+}
+
+/// A batch of exactly MAX_BATCH_SIZE (100) must succeed; a batch of 101 must
+/// be rejected with EscrowError::BatchTooLarge.
+#[test]
+fn test_batch_max_size_accepted_and_over_limit_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // MAX_BATCH_SIZE exercises 100 transfers, which exceeds both the default
+    // test-host CPU budget and the mainnet invocation limits. This edge-case
+    // regression still needs to be exercised, but it must temporarily raise the
+    // test budget to keep the host from aborting before the contract logic runs.
+    env.cost_estimate().disable_resource_limits();
+    env.cost_estimate()
+        .budget()
+        .reset_limits(1_000_000_000, 1_000_000_000);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    // Fund for 101 escrows at 10 each
+    mint(&env, &token, &sender, 1_010);
+
+    // Build a batch of exactly MAX_BATCH_SIZE (100)
+    let mut escrow_list_100 = soroban_sdk::Vec::new(&env);
+    for i in 0u64..100 {
+        escrow_list_100.push_back((5000u64 + i, driver.clone(), 10i128, None));
+    }
+    let count = client.create_escrows_batch(&sender, &recipient, &token, &escrow_list_100);
+    assert_eq!(count, 100, "batch of 100 must be accepted");
+
+    // Build a batch of 101 (one over the limit)
+    let sender2 = Address::generate(&env);
+    let recipient2 = Address::generate(&env);
+    mint(&env, &token, &sender2, 1_010);
+    let mut escrow_list_101 = soroban_sdk::Vec::new(&env);
+    for i in 0u64..101 {
+        escrow_list_101.push_back((6000u64 + i, driver.clone(), 10i128, None));
+    }
+    let result = client.try_create_escrows_batch(&sender2, &recipient2, &token, &escrow_list_101);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::BatchTooLarge.into()),
+        _ => panic!("Expected EscrowError::BatchTooLarge for a batch of 101"),
+    }
+}
+
+/// A duplicate delivery_id inside one batch must be rejected; no partial state
+/// should survive (the escrow contract panics on the second duplicate, which
+/// causes Soroban to roll back the entire transaction).
+#[test]
+fn test_batch_duplicate_delivery_id_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 3000);
+
+    // Duplicate: delivery_id 7001 appears twice
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((7001u64, driver.clone(), 1000i128, None));
+    escrow_list.push_back((7001u64, driver.clone(), 1000i128, None));
+    escrow_list.push_back((7002u64, driver.clone(), 1000i128, None));
+
+    let result = client.try_create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::DuplicateDelivery.into()),
+        _ => panic!("Expected FaniLabError::DuplicateDelivery for a batch with a duplicate ID"),
+    }
+}
+
+/// A duplicate delivery_id across two separate batches (first batch succeeded,
+/// second batch contains the same ID) must be rejected.
+#[test]
+fn test_batch_duplicate_delivery_id_across_batches_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 4000);
+
+    // First batch succeeds
+    let mut first_batch = soroban_sdk::Vec::new(&env);
+    first_batch.push_back((8001u64, driver.clone(), 1000i128, None));
+    first_batch.push_back((8002u64, driver.clone(), 1000i128, None));
+    client.create_escrows_batch(&sender, &recipient, &token, &first_batch);
+
+    // Second batch re-uses 8001, which must be rejected
+    let mut second_batch = soroban_sdk::Vec::new(&env);
+    second_batch.push_back((8003u64, driver.clone(), 1000i128, None));
+    second_batch.push_back((8001u64, driver.clone(), 1000i128, None)); // already exists
+    let result = client.try_create_escrows_batch(&sender, &recipient, &token, &second_batch);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::DuplicateDelivery.into()),
+        _ => panic!("Expected FaniLabError::DuplicateDelivery for a cross-batch duplicate"),
+    }
+}
+
+/// A batch containing the same driver twice is the edge case most likely to
+/// expose a driver-index bug. Both escrows must appear in that driver's index.
+#[test]
+fn test_batch_same_driver_twice_both_indexed() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 2000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((9001u64, driver.clone(), 1000i128, None));
+    escrow_list.push_back((9002u64, driver.clone(), 1000i128, None));
+
+    let count = client.create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+    assert_eq!(count, 2);
+
+    // Both delivery IDs must appear in the driver's index (insertion order)
+    let driver_idx = client.get_escrows_by_driver(&driver);
+    assert_eq!(driver_idx.len(), 2);
+    assert_eq!(driver_idx.get(0), Some(9001u64));
+    assert_eq!(driver_idx.get(1), Some(9002u64));
+}
+
+/// created_at and expires_at are set correctly for all escrows in a batch.
+#[test]
+fn test_batch_timestamps_set_correctly() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    // Advance time a bit so created_at is non-zero
+    env.ledger().set_timestamp(1_000_000);
+    mint(&env, &token, &sender, 2000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((9101u64, driver.clone(), 1000i128, None));
+    escrow_list.push_back((9102u64, driver.clone(), 1000i128, None));
+
+    client.create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+
+    for id in [9101u64, 9102u64] {
+        let r = client.get_escrow(&id);
+        assert_eq!(
+            r.created_at, 1_000_000,
+            "created_at must equal ledger timestamp"
+        );
+        assert_eq!(
+            r.expires_at,
+            Some(1_000_000 + 30 * 24 * 60 * 60),
+            "expires_at must be created_at + 30 days"
+        );
+    }
+}
+
+/// An empty batch must succeed and return 0.
+#[test]
+fn test_batch_empty_list_returns_zero() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+
+    let empty: soroban_sdk::Vec<(u64, Address, i128, Option<u64>)> = soroban_sdk::Vec::new(&env);
+    let count = client.create_escrows_batch(&sender, &recipient, &token, &empty);
+    assert_eq!(count, 0, "empty batch must return 0");
+    assert_eq!(
+        client.get_total_locked(&token),
+        0,
+        "TotalLocked must remain 0 after empty batch"
+    );
+}
+
+/// A foreign (non-protocol) token must be rejected before any transfer occurs.
+#[test]
+fn test_batch_foreign_token_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    let other_token_admin = Address::generate(&env);
+    let other_token = setup_token(&env, &other_token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &other_token, &sender, 1000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((9201u64, driver, 1000i128, None));
+
+    let result = client.try_create_escrows_batch(&sender, &recipient, &other_token, &escrow_list);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidToken.into()),
+        _ => panic!("Expected EscrowError::InvalidToken for a non-protocol token"),
+    }
+}
+
+/// sender == recipient must be rejected (InvalidParties).
+#[test]
+fn test_batch_invalid_parties_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let actor = Address::generate(&env); // same sender and recipient
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &actor, 1000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((9301u64, driver, 1000i128, None));
+
+    let result = client.try_create_escrows_batch(&actor, &actor, &token, &escrow_list);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidParties.into()),
+        _ => panic!("Expected EscrowError::InvalidParties when sender == recipient"),
+    }
+}
+
+/// A zero or negative amount must be rejected (InvalidAmount).
+#[test]
+fn test_batch_zero_amount_rejected() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+
+    let mut escrow_list = soroban_sdk::Vec::new(&env);
+    escrow_list.push_back((9401u64, driver, 0i128, None)); // zero amount
+
+    let result = client.try_create_escrows_batch(&sender, &recipient, &token, &escrow_list);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidAmount.into()),
+        _ => panic!("Expected EscrowError::InvalidAmount for a zero-amount escrow"),
+    }
+}
+
+// ── Issue #457 — set_holdback_window / release_expired_holdback ────────────────
+//
+// `release_expired_holdback` is the permissionless escape hatch that stops a
+// driver's funds from being stranded in `Holdback` forever when the recipient
+// never releases them and no dispute freezes the escrow. It and the admin-
+// configurable window governing it had no direct test coverage, so the
+// timelock, the bounds, the authorization, and the state guards were all
+// unpinned.
+
+/// Default window applies before any admin configuration.
+#[test]
+fn test_holdback_window_defaults_before_admin_configures_it() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::DEFAULT_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// Admin may set any window at or above the minimum, and it is readable back.
+#[test]
+fn test_set_holdback_window_by_admin_updates_window() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    let new_window = constants::MIN_HOLDBACK_WINDOW_SECONDS + 3600;
+    client.set_holdback_window(&admin, &new_window);
+
+    assert_eq!(client.get_holdback_window(), new_window);
+}
+
+/// Exactly the minimum is accepted — the bound is inclusive.
+#[test]
+fn test_set_holdback_window_accepts_exact_minimum() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    client.set_holdback_window(&admin, &constants::MIN_HOLDBACK_WINDOW_SECONDS);
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::MIN_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// Exactly the maximum is accepted.
+#[test]
+fn test_set_holdback_window_accepts_exact_maximum() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    client.set_holdback_window(&admin, &constants::MAX_HOLDBACK_WINDOW_SECONDS);
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::MAX_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// A value above the maximum is rejected and leaves the configured window
+/// unchanged.
+#[test]
+fn test_set_holdback_window_rejects_above_maximum() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    client.set_holdback_window(&admin, &constants::MIN_HOLDBACK_WINDOW_SECONDS);
+    let result = client.try_set_holdback_window(
+        &admin,
+        &(constants::MAX_HOLDBACK_WINDOW_SECONDS + 1),
+    );
+    match result {
+        Err(Ok(err)) => assert_eq!(err, EscrowError::InvalidState.into()),
+        _ => panic!("Expected EscrowError::InvalidState for an above-maximum window"),
+    }
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::MIN_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// One second below the minimum is rejected with `InvalidState` (code 5), and
+/// the previously configured window is left untouched.
+#[test]
+fn test_set_holdback_window_rejects_below_minimum() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    let result =
+        client.try_set_holdback_window(&admin, &(constants::MIN_HOLDBACK_WINDOW_SECONDS - 1));
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for a below-minimum window"),
+    }
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::DEFAULT_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// A zero window must be rejected too — the sharpest edge of the bound.
+#[test]
+fn test_set_holdback_window_rejects_zero() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    let result = client.try_set_holdback_window(&admin, &0u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for a zero window"),
+    }
+}
+
+/// Only the admin may reconfigure the window; a stranger is rejected with
+/// `FaniLabError::Unauthorized` (code 1).
+#[test]
+fn test_set_holdback_window_rejects_non_admin() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    let result = client.try_set_holdback_window(&stranger, &(7 * 24 * 60 * 60));
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized for a non-admin caller"),
+    }
+
+    assert_eq!(
+        client.get_holdback_window(),
+        constants::DEFAULT_HOLDBACK_WINDOW_SECONDS
+    );
+}
+
+/// Before the window elapses the permissionless release is refused with
+/// `TimelockNotElapsed` (code 9) and nothing moves.
+#[test]
+fn test_release_expired_holdback_rejected_before_timelock() {
+    let (env, contract_id, token, _admin, _sender, _recipient, driver) =
+        setup_holdback_escrow(9501, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let result = client.try_release_expired_holdback(&9501u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::TimelockNotElapsed.into()),
+        _ => panic!("Expected FaniLabError::TimelockNotElapsed before the window elapsed"),
+    }
+
+    assert_eq!(
+        client.get_escrow(&9501u64).status,
+        EscrowStatus::Holdback
+    );
+    assert_eq!(balance(&env, &token, &contract_id), 1000);
+    assert_eq!(balance(&env, &token, &driver), 0);
+    assert_eq!(client.get_total_locked(&token), 1000);
+}
+
+/// One second before the deadline is still too early; at the deadline it
+/// succeeds.  This pins the comparison as inclusive of the boundary.
+#[test]
+fn test_release_expired_holdback_boundary_is_inclusive() {
+    let (env, contract_id, token, _admin, _sender, _recipient, driver) =
+        setup_holdback_escrow(9502, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let started_at = env.ledger().timestamp();
+    let deadline = started_at + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS;
+
+    // deadline - 1 → still locked.
+    env.ledger().set_timestamp(deadline - 1);
+    assert!(client.try_release_expired_holdback(&9502u64).is_err());
+
+    // deadline → released, permissionlessly (no caller required).
+    env.ledger().set_timestamp(deadline);
+    client.release_expired_holdback(&9502u64);
+
+    assert_eq!(
+        client.get_escrow(&9502u64).status,
+        EscrowStatus::Released
+    );
+    assert_eq!(balance(&env, &token, &driver), 1000);
+    assert_eq!(balance(&env, &token, &contract_id), 0);
+    assert_eq!(client.get_total_locked(&token), 0);
+}
+
+/// The release needs no authorization at all — the function takes no caller —
+/// which is exactly what makes it the escape hatch against a non-responsive
+/// recipient.
+#[test]
+fn test_release_expired_holdback_is_permissionless() {
+    let (env, contract_id, token, _admin, _sender, _recipient, driver) =
+        setup_holdback_escrow(9503, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS);
+
+    client.release_expired_holdback(&9503u64);
+
+    assert_eq!(
+        client.get_escrow(&9503u64).status,
+        EscrowStatus::Released
+    );
+    assert_eq!(balance(&env, &token, &driver), 1000);
+}
+
+/// The admin-configured window — not the default — is what governs the
+/// timelock, so shortening it lets the driver reclaim sooner.
+#[test]
+fn test_release_expired_holdback_uses_admin_configured_window() {
+    let (env, contract_id, token, admin, _sender, _recipient, driver) =
+        setup_holdback_escrow(9504, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    // An admin may lengthen the window beyond the default.
+    let long_window = constants::DEFAULT_HOLDBACK_WINDOW_SECONDS * 2;
+    client.set_holdback_window(&admin, &long_window);
+
+    let started_at = env.ledger().timestamp();
+
+    // The default window has elapsed, but the configured one has not.
+    env.ledger()
+        .set_timestamp(started_at + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS);
+    assert!(client.try_release_expired_holdback(&9504u64).is_err());
+
+    env.ledger().set_timestamp(started_at + long_window);
+    client.release_expired_holdback(&9504u64);
+
+    assert_eq!(balance(&env, &token, &driver), 1000);
+}
+
+/// Only a `Holdback` escrow may be reclaimed this way; a `Locked` one is
+/// rejected with `InvalidState` regardless of how long it has been open.
+#[test]
+fn test_release_expired_holdback_rejects_non_holdback_escrow() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(&sender, &recipient, &driver, &9505u64, &token, &1000, &None);
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS * 10);
+
+    let result = client.try_release_expired_holdback(&9505u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for a Locked escrow"),
+    }
+
+    assert_eq!(client.get_escrow(&9505u64).status, EscrowStatus::Locked);
+    assert_eq!(balance(&env, &token, &sender), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 1000);
+}
+
+/// An unknown delivery has no record to reclaim.
+#[test]
+fn test_release_expired_holdback_rejects_unknown_delivery() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    client.init(&admin, &token, &0);
+
+    assert!(client.try_release_expired_holdback(&9506u64).is_err());
+}
+
+/// A protocol-wide pause freezes the escape hatch too, so an admin can halt
+/// the permissionless path during an incident.
+#[test]
+fn test_release_expired_holdback_rejected_while_paused() {
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
+        setup_holdback_escrow(9507, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS);
+    client.set_paused(&admin, &true);
+
+    let result = client.try_release_expired_holdback(&9507u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::ProtocolPaused.into()),
+        _ => panic!("Expected FaniLabError::ProtocolPaused"),
+    }
+
+    assert_eq!(
+        client.get_escrow(&9507u64).status,
+        EscrowStatus::Holdback
+    );
+}
+
+/// An escrow disputed out of `Holdback` (i.e. `Paused`) falls back to dispute
+/// arbitration; the permissionless path must not release it.
+#[test]
+fn test_release_expired_holdback_rejects_disputed_escrow() {
+    let (env, contract_id, _token, admin, _sender, _recipient, _driver) =
+        setup_holdback_escrow(9508, 1000);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let dispute_contract = Address::generate(&env);
+    client.set_dispute_resolution_contract(&admin, &dispute_contract);
+
+    client.raise_dispute(&dispute_contract, &9508u64);
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + constants::DEFAULT_HOLDBACK_WINDOW_SECONDS);
+
+    let result = client.try_release_expired_holdback(&9508u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState for a Paused escrow"),
+    }
+}
+
+/// Issue #448: Verify that a recipient cannot call mark_holdback_escrow directly,
+/// and that only the configured delivery_contract is authorized.
+#[test]
+fn test_recipient_cannot_call_mark_holdback_escrow_directly() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let delivery_contract = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(&sender, &recipient, &driver, &10001u64, &token, &1000, &None);
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+
+    // Calling mark_holdback_escrow directly as recipient must fail with Unauthorized
+    let res = client.try_mark_holdback_escrow(&recipient, &10001u64);
+    assert_eq!(res.err(), Some(Ok(FaniLabError::Unauthorized.into())));
+
+    // Sender also cannot call it
+    let res_sender = client.try_mark_holdback_escrow(&sender, &10001u64);
+    assert_eq!(res_sender.err(), Some(Ok(FaniLabError::Unauthorized.into())));
+
+    // Admin also cannot call it (restricted to delivery_contract ONLY)
+    let res_admin = client.try_mark_holdback_escrow(&admin, &10001u64);
+    assert_eq!(res_admin.err(), Some(Ok(FaniLabError::Unauthorized.into())));
+
+    // Only delivery_contract succeeds
+    let ok_res = client.try_mark_holdback_escrow(&delivery_contract, &10001u64);
+    assert!(ok_res.is_ok());
+    assert_eq!(client.get_escrow(&10001u64).status, EscrowStatus::Holdback);
+}
+
+#[test]
+fn test_mark_holdback_escrow_fails_when_delivery_contract_not_initialized() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(&sender, &recipient, &driver, &10002u64, &token, &1000, &None);
+
+    let res = client.try_mark_holdback_escrow(&recipient, &10002u64);
+    assert_eq!(res.err(), Some(Ok(FaniLabError::NotInitialized.into())));
+}
+
+// ── Issue #460: SenderVolume TTL extension ────────────────────────────────
+//
+// The sender volume drives the volume-tier fee discount, so a silently expired
+// `DataKey::SenderVolume` entry would wipe an active sender's accrued discount.
+// Every mutation site must therefore extend the entry's TTL. `extend_ttl` raises
+// a below-threshold entry to the protocol-wide `LEDGER_TTL_EXTEND_TO`, which is
+// far beyond the host's default entry TTL, so these assertions fail outright
+// when the `extend_ttl` call is missing.
+
+/// Read the TTL the contract holds for a sender's volume entry.
+fn sender_volume_ttl(env: &Env, contract_id: &Address, sender: &Address) -> u32 {
+    let key = DataKey::SenderVolume(sender.clone());
+    env.as_contract(contract_id, || env.storage().persistent().get_ttl(&key))
+}
+
+/// TTL every SenderVolume write is expected to leave behind. `extend_ttl`
+/// raises a below-threshold entry to `LEDGER_TTL_EXTEND_TO`; the point of these
+/// assertions is that this value is far above the host's default entry TTL, so
+/// they fail when the `extend_ttl` call is missing.
+const EXPECTED_VOLUME_TTL: u32 = ttl::LEDGER_TTL_EXTEND_TO;
+
+/// TTL the host gives a persistent entry written without `extend_ttl` — the
+/// value `DataKey::SenderVolume` would be left with under the Issue #460 bug.
+fn default_persistent_ttl(env: &Env, contract_id: &Address) -> u32 {
+    let key = Symbol::new(env, "ttl_probe");
+    env.as_contract(contract_id, || {
+        env.storage().persistent().set(&key, &1u32);
+        env.storage().persistent().get_ttl(&key)
+    })
+}
+
+#[test]
+fn test_volume_tiers_ttl_is_extended() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    client.set_volume_tiers(&admin, &soroban_sdk::Vec::new(&env));
+
+    let ttl = env.as_contract(&contract_id, || {
+        env.storage().persistent().get_ttl(&DataKey::VolumeTiers)
+    });
+    assert_eq!(ttl, EXPECTED_VOLUME_TTL);
+    assert!(ttl > default_persistent_ttl(&env, &contract_id));
+}
+
+#[test]
+fn test_sender_volume_ttl_extended_on_release_escrow() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &100);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10300u64, &token, &1000, &None,
+    );
+    client.release_escrow(&recipient, &10300u64);
+
+    assert_eq!(client.get_sender_volume(&sender), 1u32);
+    assert_eq!(
+        sender_volume_ttl(&env, &contract_id, &sender),
+        EXPECTED_VOLUME_TTL
+    );
+    // The extended TTL must be strictly better than the host default the
+    // volume entry would have been left with without the `extend_ttl` call.
+    assert!(EXPECTED_VOLUME_TTL > default_persistent_ttl(&env, &contract_id));
+}
+
+#[test]
+fn test_sender_volume_ttl_extended_on_release_holdback_escrow() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &100);
+    mint(&env, &token, &sender, 1000);
+    let delivery_contract = Address::generate(&env);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10301u64, &token, &1000, &None,
+    );
+    client.set_delivery_contract(&admin, &delivery_contract);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_delivery_contract();
+    client.mark_holdback_escrow(&delivery_contract, &10301u64);
+    client.release_holdback_escrow(&recipient, &10301u64);
+
+    assert_eq!(client.get_sender_volume(&sender), 1u32);
+    assert_eq!(
+        sender_volume_ttl(&env, &contract_id, &sender),
+        EXPECTED_VOLUME_TTL
+    );
+}
+
+#[test]
+fn test_sender_volume_ttl_extended_on_resolve_dispute_release_to_driver() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &100);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10302u64, &token, &1000, &None,
+    );
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &10302u64);
+    client.resolve_dispute(&admin, &10302u64, &true);
+
+    assert_eq!(client.get_sender_volume(&sender), 1u32);
+    assert_eq!(
+        sender_volume_ttl(&env, &contract_id, &sender),
+        EXPECTED_VOLUME_TTL
+    );
+}
+
+#[test]
+fn test_sender_volume_ttl_extended_on_resolve_dispute_split() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &100);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10303u64, &token, &1000, &None,
+    );
+    client.raise_dispute(&new_dispute_contract(&env, &client, &admin), &10303u64);
+    client.resolve_dispute_split(&admin, &10303u64, &5000u32);
+
+    assert_eq!(client.get_sender_volume(&sender), 1u32);
+    assert_eq!(
+        sender_volume_ttl(&env, &contract_id, &sender),
+        EXPECTED_VOLUME_TTL
+    );
+}
+
+/// The user-visible consequence of the missing `extend_ttl`: an active sender's
+/// accrued volume (and therefore their tier discount) must survive well past
+/// the host's default entry lifetime, instead of being silently archived.
+#[test]
+fn test_sender_volume_survives_well_past_default_entry_lifetime() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &100);
+    mint(&env, &token, &sender, 10000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10304u64, &token, &1000, &None,
+    );
+    client.release_escrow(&recipient, &10304u64);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10305u64, &token, &1000, &None,
+    );
+    client.release_escrow(&recipient, &10305u64);
+    assert_eq!(client.get_sender_volume(&sender), 2u32);
+
+    // Idle for well over the 30-day window an un-extended entry would get.
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 45 * 24 * 60 * 60);
+
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10306u64, &token, &1000, &None,
+    );
+    client.release_escrow(&recipient, &10306u64);
+
+    // Volume accrued at 1 and 2 is retained and the third release takes it to 3.
+    assert_eq!(client.get_sender_volume(&sender), 3u32);
+}
+
+// ── Issue #461: admin_freeze_funds ─────────────────────────────────────────
+
+/// Issue #461: `freeze_funds` documents that an admin can secure a suspicious
+/// escrow during a protocol pause, but its only caller is the dispute contract,
+/// which rejects admin callers. `admin_freeze_funds` makes that path reachable.
+#[test]
+fn test_admin_freeze_funds_allowed_while_paused() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10400u64, &token, &1000, &None,
+    );
+    client.set_paused(&admin, &true);
+
+    client.admin_freeze_funds(&admin, &10400u64);
+
+    assert_eq!(client.get_escrow(&10400u64).status, EscrowStatus::Paused);
+    // Freezing secures but never moves funds.
+    assert_eq!(balance(&env, &token, &sender), 0);
+    assert_eq!(balance(&env, &token, &contract_id), 1000);
+}
+
+/// The admin path works identically when the protocol is not paused.
+#[test]
+fn test_admin_freeze_funds_allowed_while_not_paused() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10401u64, &token, &1000, &None,
+    );
+
+    client.admin_freeze_funds(&admin, &10401u64);
+
+    assert_eq!(client.get_escrow(&10401u64).status, EscrowStatus::Paused);
+}
+
+/// A holdback escrow can be frozen too — the same Locked/Holdback → Paused
+/// transition `freeze_funds` performs.
+#[test]
+fn test_admin_freeze_funds_on_holdback_escrow() {
+    let (
+        env,
+        delivery_id,
+        delivery_addr,
+        escrow_addr,
+        _dispute_addr,
+        _identity_addr,
+        _token,
+        admin,
+        _sender,
+        _recipient,
+        _driver,
+    ) = setup_wired_protocol(1000);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_addr);
+    let client = EscrowContractClient::new(&env, &escrow_addr);
+
+    let key = shared_types::delivery_key(delivery_id);
+    env.as_contract(&delivery_addr, || {
+        let mut record: shared_types::DeliveryRecord =
+            env.storage().persistent().get(&key).unwrap();
+        record.status = delivery_contract::DeliveryStatus::Delivered;
+        env.storage().persistent().set(&key, &record);
+    });
+    client.mark_holdback_escrow(&delivery_addr, &u64::from(delivery_id));
+    client.admin_freeze_funds(&admin, &u64::from(delivery_id));
+
+    let record = client.get_escrow(&u64::from(delivery_id));
+    assert_eq!(record.status, EscrowStatus::Paused);
+    assert_eq!(record.disputed_by, Some(admin.clone()));
+    assert_eq!(
+        delivery_client.get_delivery(&delivery_id).status,
+        delivery_contract::DeliveryStatus::Disputed
+    );
+}
+
+#[test]
+fn test_admin_freeze_funds_synchronizes_delivery_and_records_admin() {
+    let (
+        env,
+        delivery_id,
+        delivery_addr,
+        escrow_addr,
+        _dispute_addr,
+        _identity_addr,
+        _token,
+        admin,
+        _sender,
+        _recipient,
+        _driver,
+    ) = setup_wired_protocol(1000);
+    let delivery_client = delivery_contract::DeliveryContractClient::new(&env, &delivery_addr);
+    let escrow_client = EscrowContractClient::new(&env, &escrow_addr);
+
+    escrow_client.admin_freeze_funds(&admin, &u64::from(delivery_id));
+
+    let record = escrow_client.get_escrow(&u64::from(delivery_id));
+    assert_eq!(record.status, EscrowStatus::Paused);
+    assert_eq!(record.disputed_by, Some(admin));
+    assert_eq!(
+        delivery_client.get_delivery(&delivery_id).status,
+        delivery_contract::DeliveryStatus::Disputed
+    );
+}
+
+/// Only the protocol admin may use the admin override; the sender, recipient and
+/// driver keep using the dispute path.
+#[test]
+fn test_admin_freeze_funds_rejects_non_admin() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10403u64, &token, &1000, &None,
+    );
+
+    for impostor in [&sender, &recipient, &driver] {
+        let result = client.try_admin_freeze_funds(impostor, &10403u64);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+            _ => panic!("Expected FaniLabError::Unauthorized"),
+        }
+    }
+
+    assert_eq!(client.get_escrow(&10403u64).status, EscrowStatus::Locked);
+}
+
+/// Freezing a terminal escrow is meaningless — the funds are gone — so it must
+/// revert rather than record a freeze against a settled delivery.
+#[test]
+fn test_admin_freeze_funds_rejects_terminal_state() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10404u64, &token, &1000, &None,
+    );
+    client.release_escrow(&recipient, &10404u64);
+
+    let result = client.try_admin_freeze_funds(&admin, &10404u64);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
+    }
+}
+
+/// Re-freezing an already frozen escrow is a harmless no-op, matching
+/// `freeze_funds`.
+#[test]
+fn test_admin_freeze_funds_is_idempotent() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, 1000);
+    client.create_escrow(
+        &sender, &recipient, &driver, &10405u64, &token, &1000, &None,
+    );
+
+    client.admin_freeze_funds(&admin, &10405u64);
+    client.admin_freeze_funds(&admin, &10405u64);
+
+    assert_eq!(client.get_escrow(&10405u64).status, EscrowStatus::Paused);
 }

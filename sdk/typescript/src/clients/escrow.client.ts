@@ -7,6 +7,53 @@ import { nativeToScVal } from '@stellar/stellar-sdk';
 import { EscrowRecord, ContractInvokeOptions } from '../types/common.types';
 import { ContractInvoker, address, bool, i128, map, u32, u64, vec } from './invoker';
 
+/**
+ * Normalize an optional escrow field: treat `null` and `undefined` alike as
+ * absent, and reject malformed present values with a field-specific error.
+ */
+function optionalField<T>(value: T | null | undefined, field: string, isValid: (v: T) => boolean): T | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (!isValid(value)) {
+    throw new Error(`Invalid escrow field \`${field}\`: ${String(value)}`);
+  }
+  return value;
+}
+
+/**
+ * Raised when a deployment's protocol version cannot be reconciled with the
+ * versions an application supports.
+ *
+ * `reason` distinguishes a deployment that reported a version the caller does
+ * not support (`'unsupported'`) from one whose version could not be read at all
+ * (`'unavailable'`).
+ */
+export class ProtocolCompatibilityError extends Error {
+  readonly deployedVersion: number | undefined;
+  readonly supportedVersions: readonly number[];
+  readonly reason: 'unsupported' | 'unavailable';
+
+  constructor(
+    reason: 'unsupported' | 'unavailable',
+    deployedVersion: number | undefined,
+    supportedVersions: readonly number[]
+  ) {
+    const message = reason === 'unavailable'
+      ? `Unable to determine the deployed protocol version; supported versions: ${formatVersions(supportedVersions)}`
+      : `Deployed protocol version ${String(deployedVersion)} is not supported; supported versions: ${formatVersions(supportedVersions)}`;
+    super(message);
+    this.name = 'ProtocolCompatibilityError';
+    this.reason = reason;
+    this.deployedVersion = deployedVersion;
+    this.supportedVersions = [...supportedVersions];
+  }
+}
+
+function formatVersions(versions: readonly number[]): string {
+  return versions.length === 0 ? '(none)' : versions.join(', ');
+}
+
 export class EscrowClient {
   private readonly invoker: ContractInvoker;
 
@@ -39,6 +86,41 @@ export class EscrowClient {
   }
 
   /**
+   * Assert that the deployed contract's protocol version is one the caller
+   * supports, before proceeding with writes.
+   *
+   * Performs a read-only `get_protocol_version` call (no mutation is
+   * submitted) and resolves with the deployed version when it is included in
+   * `supportedVersions`. Otherwise — including when the version cannot be read
+   * or is unavailable — rejects with a `ProtocolCompatibilityError`.
+   */
+  async assertProtocolCompatibility(
+    supportedVersions: readonly number[],
+    options?: ContractInvokeOptions
+  ): Promise<number> {
+    let deployedVersion: number | undefined;
+    try {
+      const result = await this.invoker.call('get_protocol_version', [], options);
+      if (result !== null && result !== undefined) {
+        const parsed = Number(String(result));
+        if (Number.isFinite(parsed)) {
+          deployedVersion = parsed;
+        }
+      }
+    } catch {
+      throw new ProtocolCompatibilityError('unavailable', undefined, supportedVersions);
+    }
+
+    if (deployedVersion === undefined) {
+      throw new ProtocolCompatibilityError('unavailable', undefined, supportedVersions);
+    }
+    if (!supportedVersions.includes(deployedVersion)) {
+      throw new ProtocolCompatibilityError('unsupported', deployedVersion, supportedVersions);
+    }
+    return deployedVersion;
+  }
+
+  /**
    * Get the admin address
    */
   async getAdmin(options?: ContractInvokeOptions): Promise<string> {
@@ -53,10 +135,81 @@ export class EscrowClient {
   }
 
   /**
+   * Get the total amount of a token currently locked in escrows
+   */
+  async getTotalLocked(token: string, options?: ContractInvokeOptions): Promise<bigint> {
+    return BigInt(String(await this.invoker.call('get_total_locked', [address(token)], options)));
+  }
+
+  /**
+   * Get the token balance held by the contract but not tracked as escrowed
+   */
+  async getUntrackedBalance(token: string, options?: ContractInvokeOptions): Promise<bigint> {
+    return BigInt(String(await this.invoker.call('get_untracked_balance', [address(token)], options)));
+  }
+
+  /**
+   * Sweep untracked token balance to a recipient (admin only)
+   */
+  async sweepUntrackedBalance(
+    params: EscrowTypes.SweepUntrackedBalanceParams,
+    options?: ContractInvokeOptions
+  ): Promise<bigint> {
+    return BigInt(String(await this.invoker.call(
+      'sweep_untracked_balance',
+      [address(params.admin), address(params.token), address(params.recipient)],
+      options
+    )));
+  }
+
+  /**
+   * Set volume thresholds and fee discounts for high-volume senders (admin only)
+   *
+   * Volume thresholds are wide on-chain counters, so they are encoded as
+   * `i128` (not `u32`) to preserve large values without rounding.
+   */
+  async setVolumeTiers(
+    params: EscrowTypes.SetVolumeTiersParams,
+    options?: ContractInvokeOptions
+  ): Promise<void> {
+    const tiers = vec(params.tiers.map((tier) =>
+      map([
+        ['volume_threshold', i128(tier.volumeThreshold)],
+        ['discount_bps', u32(tier.discountBps)],
+      ])
+    ));
+    await this.invoker.call('set_volume_tiers', [address(params.admin), tiers], options);
+  }
+
+  /**
+   * Get configured sender volume thresholds and discounts
+   *
+   * Thresholds are returned as `bigint` so wide on-chain counters are not
+   * rounded through `Number`.
+   */
+  async getVolumeTiers(options?: ContractInvokeOptions): Promise<EscrowTypes.VolumeTier[]> {
+    const result = await this.invoker.call('get_volume_tiers', [], options);
+    return (result as Array<Record<string, unknown>>).map((tier) => ({
+      volumeThreshold: BigInt(String(tier.volume_threshold)),
+      discountBps: Number(tier.discount_bps),
+    }));
+  }
+
+  /**
+   * Get a sender's accumulated volume
+   *
+   * Returned as `bigint` to preserve wide on-chain counters without rounding.
+   */
+  async getSenderVolume(sender: string, options?: ContractInvokeOptions): Promise<bigint> {
+    return BigInt(String(await this.invoker.call('get_sender_volume', [address(sender)], options)));
+  }
+
+  /**
    * Create a new escrow for a delivery
    */
   async createEscrow(params: EscrowTypes.CreateEscrowParams, options?: ContractInvokeOptions): Promise<bigint> {
-    const result = await this.invoker.call('create_escrow', [address(params.sender), address(params.recipient), address(params.driver), u64(params.deliveryId), address(params.token), i128(params.amount), params.fleetId === undefined ? xdrVoid() : u64(params.fleetId)], options);
+    const fleetId = optionalField(params.fleetId, 'fleetId', (v) => typeof v === 'bigint' || typeof v === 'number' || typeof v === 'string');
+    const result = await this.invoker.call('create_escrow', [address(params.sender), address(params.recipient), address(params.driver), u64(params.deliveryId), address(params.token), i128(params.amount), fleetId === undefined ? xdrVoid() : u64(fleetId)], options);
     return BigInt(String(result));
   }
 
@@ -67,12 +220,18 @@ export class EscrowClient {
     params: EscrowTypes.CreateEscrowBatchParams,
     options?: ContractInvokeOptions
   ): Promise<bigint[]> {
-    const entries = params.escrowList.map((entry) => map([
-      ['delivery_id', u64(entry.deliveryId)],
-      ['driver', address(entry.driver)],
-      ['amount', i128(entry.amount)],
-    ]));
-    const result = await this.invoker.call('create_escrows_batch', [address(params.sender), address(params.recipient), address(params.token), vec(entries)], options);
+    // `create_escrows_batch` takes a `Vec<(u64, Address, i128, Option<u64>)>`,
+    // so each entry must be encoded as its own Vec ScVal, not a bare array.
+    const entries = params.escrowList.map((entry) => {
+      const fleetId = optionalField(entry.fleetId, 'fleetId', (v) => typeof v === 'bigint' || typeof v === 'number' || typeof v === 'string');
+      return vec([
+        u64(entry.deliveryId),
+        address(entry.driver),
+        i128(entry.amount),
+        fleetId === undefined ? xdrVoid() : u64(fleetId),
+      ]);
+    });
+    const result = await this.invoker.call('create_escrows_batch', [address(params.sender), address(params.recipient), address(params.token), u64(params.fleetId ?? 0), vec(entries)], options);
     return decodeIds(result);
   }
 
@@ -137,122 +296,52 @@ export class EscrowClient {
   }
 
   /**
-   * Mark an escrow as holdback
+   * Permissionless counterpart to `releaseHoldbackEscrow`: settle an escrow
+   * that has been in `Holdback` for at least the configured holdback window.
+   *
+   * This is the driver-protection fallback introduced in Issue #192 — without
+   * it a recipient who never calls `releaseHoldbackEscrow` could strand the
+   * driver's funds in `Holdback` indefinitely.
    */
-  async markHoldbackEscrow(
-    params: EscrowTypes.MarkHoldbackEscrowParams,
+  async releaseExpiredHoldback(
+    params: EscrowTypes.ReleaseExpiredHoldbackParams,
     options?: ContractInvokeOptions
   ): Promise<void> {
-    await this.invoker.call('mark_holdback_escrow', [address(params.caller), u64(params.deliveryId)], options);
+    await this.invoker.call('release_expired_holdback', [u64(params.deliveryId)], options);
   }
 
   /**
-   * Get an escrow record by delivery ID
+   * Decode an on-chain escrow record into a typed `EscrowRecord`.
+   *
+   * Optional fields are normalized so that `null` and `undefined` are treated
+   * identically (both become `undefined`), and malformed present values are
+   * rejected with field-specific errors instead of silently becoming `NaN`.
    */
-  async getEscrow(deliveryId: bigint, options?: ContractInvokeOptions): Promise<EscrowRecord> {
-    return decodeEscrow(await this.invoker.call('get_escrow', [u64(deliveryId)], options));
-  }
+  decodeEscrow(raw: Record<string, unknown>): EscrowRecord {
+    const fleetId = optionalField(raw.fleet_id, 'fleet_id', (v) => typeof v === 'bigint' || typeof v === 'number' || typeof v === 'string');
+    const disputeReason = optionalField(raw.dispute_reason, 'dispute_reason', (v) => typeof v === 'string');
+    const resolvedAt = optionalField(raw.resolved_at, 'resolved_at', (v) => typeof v === 'bigint' || typeof v === 'number' || typeof v === 'string');
 
-  /**
-   * Get all escrow IDs for a sender
-   */
-  async getEscrowsBySender(sender: string, options?: ContractInvokeOptions): Promise<bigint[]> {
-    return decodeIds(await this.invoker.call('get_escrows_by_sender', [address(sender)], options));
-  }
-
-  /**
-   * Get all escrow IDs for a recipient
-   */
-  async getEscrowsByRecipient(recipient: string, options?: ContractInvokeOptions): Promise<bigint[]> {
-    return decodeIds(await this.invoker.call('get_escrows_by_recipient', [address(recipient)], options));
-  }
-
-  /**
-   * Get all escrow IDs for a driver
-   */
-  async getEscrowsByDriver(driver: string, options?: ContractInvokeOptions): Promise<bigint[]> {
-    return decodeIds(await this.invoker.call('get_escrows_by_driver', [address(driver)], options));
-  }
-
-  /**
-   * Reclaim an escrow that has expired
-   */
-  async reclaimExpiredEscrow(
-    params: EscrowTypes.ReclaimExpiredEscrowParams,
-    options?: ContractInvokeOptions
-  ): Promise<void> {
-    await this.invoker.call('reclaim_expired_escrow', [u64(params.deliveryId)], options);
-  }
-
-  /**
-   * Get the settlement contract address
-   */
-  async getSettlementContract(options?: ContractInvokeOptions): Promise<string | null> {
-    return decodeOptionalAddress(await this.invoker.call('get_settlement_contract', [], options));
-  }
-
-  /**
-   * Set the settlement contract address
-   */
-  async setSettlementContract(
-    params: EscrowTypes.SetSettlementContractParams,
-    options?: ContractInvokeOptions
-  ): Promise<void> {
-    await this.invoker.call('set_settlement_contract', [address(params.admin), address(params.settlementContract)], options);
-  }
-
-  /**
-   * Get the fleet management contract address
-   */
-  async getFleetManagementContract(options?: ContractInvokeOptions): Promise<string | null> {
-    return decodeOptionalAddress(await this.invoker.call('get_fleet_management_contract', [], options));
-  }
-
-  /**
-   * Set the fleet management contract address
-   */
-  async setFleetManagementContract(
-    params: EscrowTypes.SetFleetManagementContractParams,
-    options?: ContractInvokeOptions
-  ): Promise<void> {
-    await this.invoker.call('set_fleet_management_contract', [address(params.admin), address(params.fleetContract)], options);
-  }
-
-  /**
-   * Check if the protocol is paused
-   */
-  async isPaused(options?: ContractInvokeOptions): Promise<boolean> {
-    return Boolean(await this.invoker.call('is_paused', [], options));
-  }
-
-  /**
-   * Pause or unpause the protocol
-   */
-  async setPaused(admin: string, paused: boolean, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('set_paused', [address(admin), bool(paused)], options);
+    return {
+      deliveryId: Number(raw.delivery_id),
+      sender: String(raw.sender),
+      recipient: String(raw.recipient),
+      driver: String(raw.driver),
+      token: String(raw.token),
+      amount: BigInt(String(raw.amount)),
+      status: String(raw.status) as EscrowRecord['status'],
+      createdAt: BigInt(String(raw.created_at)),
+      fleetId: fleetId === undefined ? undefined : BigInt(String(fleetId)),
+      disputeReason,
+      resolvedAt: resolvedAt === undefined ? undefined : BigInt(String(resolvedAt)),
+    } as EscrowRecord;
   }
 }
 
-function xdrVoid() {
+function decodeIds(result: unknown): bigint[] {
+  return (result as Array<unknown>).map((id) => BigInt(String(id)));
+}
+
+function xdrVoid(): ReturnType<typeof nativeToScVal> {
   return nativeToScVal(null);
-}
-
-function decodeIds(value: unknown): bigint[] {
-  return (value as unknown[]).map((id) => BigInt(String(id)));
-}
-
-function decodeOptionalAddress(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value);
-}
-
-function decodeEscrow(value: unknown): EscrowRecord {
-  const record = value as Record<string, unknown>;
-  return {
-    sender: String(record.sender), recipient: String(record.recipient), driver: String(record.driver),
-    token: String(record.token), amount: BigInt(String(record.amount)), status: record.status as EscrowRecord['status'],
-    createdAt: Number(record.created_at), expiresAt: record.expires_at === null ? undefined : Number(record.expires_at),
-    disputedBy: record.disputed_by === null ? undefined : String(record.disputed_by),
-    disputedAt: record.disputed_at === null ? undefined : Number(record.disputed_at),
-    fleetId: record.fleet_id === null ? undefined : Number(record.fleet_id),
-  };
 }

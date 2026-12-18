@@ -6,6 +6,47 @@ import { ContractInvokeOptions, DriverFleetStatus, FleetProfile, PendingTreasury
 import * as FleetManagementTypes from '../types/fleet_management.types';
 import { ContractInvoker, address, u32, u64, vec } from './invoker';
 
+/**
+ * Maximum roster entries the contract returns for a single `get_fleet_roster`
+ * call, mirroring `MAX_ROSTER_PAGE_SIZE` in fleet_management_contract. The
+ * contract clamps any larger `limit`, so this is a client-side convenience
+ * default for a single full-page read.
+ */
+const DEFAULT_ROSTER_PAGE_SIZE = 100;
+
+/**
+ * Explicitly decode the native `get_driver_fleet_status` result into a
+ * `DriverFleetStatus`. Soroban returns enum variants as single-element tuples
+ * (e.g. `['Pending']`, `['Active']`, `['Removed']`), so we normalize both the
+ * tuple form and bare string form, and map unknown variants to `null`.
+ */
+function decodeDriverFleetStatus(value: unknown): DriverFleetStatus | null {
+  if (value == null) {
+    return null;
+  }
+
+  let raw: unknown = value;
+  if (Array.isArray(raw)) {
+    raw = raw.length > 0 ? raw[0] : null;
+  }
+
+  if (raw == null) {
+    return null;
+  }
+
+  const name = String(raw);
+  switch (name) {
+    case 'Pending':
+      return DriverFleetStatus.Pending;
+    case 'Active':
+      return DriverFleetStatus.Active;
+    case 'Removed':
+      return DriverFleetStatus.Removed;
+    default:
+      return null;
+  }
+}
+
 export class FleetManagementClient {
   private readonly invoker: ContractInvoker;
 
@@ -21,8 +62,36 @@ export class FleetManagementClient {
     await this.invoker.call('set_identity_contract', [address(params.admin), address(params.identityContract)], options);
   }
 
+  async confirmIdentityContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_identity_contract', [], options);
+  }
+
+  /**
+   * Return the configured identity_reputation_contract address, if any.
+   * Returns `null` when no identity contract has been wired to this fleet contract yet.
+   * Exposes the on-chain `get_identity_contract` read getter (Issue #486).
+   */
+  async getIdentityContract(options?: ContractInvokeOptions): Promise<string | null> {
+    const result = await this.invoker.call('get_identity_contract', [], options);
+    return result == null ? null : String(result);
+  }
+
   async setEscrowContract(params: FleetManagementTypes.SetEscrowContractParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('set_escrow_contract', [address(params.admin), address(params.escrowContract)], options);
+  }
+
+  async confirmEscrowContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_escrow_contract', [], options);
+  }
+
+  /**
+   * Return the configured escrow_contract address, if any.
+   * Returns `null` when no escrow contract has been wired to this fleet contract yet.
+   * Exposes the on-chain `get_escrow_contract` read getter (Issue #486).
+   */
+  async getEscrowContract(options?: ContractInvokeOptions): Promise<string | null> {
+    const result = await this.invoker.call('get_escrow_contract', [], options);
+    return result == null ? null : String(result);
   }
 
   async registerFleet(params: FleetManagementTypes.RegisterFleetParams, options?: ContractInvokeOptions): Promise<bigint> {
@@ -37,8 +106,16 @@ export class FleetManagementClient {
     await this.invoker.call('deactivate_fleet', [address(params.caller), u64(params.fleetId)], options);
   }
 
+  async reactivateFleet(params: FleetManagementTypes.ReactivateFleetParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('reactivate_fleet', [address(params.caller), u64(params.fleetId)], options);
+  }
+
   async adminReassignFleetOwner(params: FleetManagementTypes.AdminReassignFleetOwnerParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('admin_reassign_fleet_owner', [address(params.admin), u64(params.fleetId), address(params.newOwner)], options);
+  }
+
+  async acceptFleetOwnerReassignment(fleetId: bigint, newOwner: string, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('accept_fleet_owner_reassignment', [address(newOwner), u64(fleetId)], options);
   }
 
   async adminForceUpdateTreasury(params: FleetManagementTypes.AdminForceUpdateTreasuryParams, options?: ContractInvokeOptions): Promise<void> {
@@ -80,16 +157,23 @@ export class FleetManagementClient {
 
   async getDriverFleetStatus(fleetId: bigint, driver: string, options?: ContractInvokeOptions): Promise<DriverFleetStatus | null> {
     const result = await this.invoker.call('get_driver_fleet_status', [u64(fleetId), address(driver)], options);
-    return result == null ? null : (result as DriverFleetStatus);
+    return decodeDriverFleetStatus(result);
   }
 
-  async getFleetRoster(fleetId: bigint, options?: ContractInvokeOptions): Promise<string[]> {
-    const result = await this.invoker.call('get_fleet_roster', [u64(fleetId)], options);
+  async getFleetRoster(params: FleetManagementTypes.GetFleetRosterParams, options?: ContractInvokeOptions): Promise<string[]> {
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? DEFAULT_ROSTER_PAGE_SIZE;
+    const result = await this.invoker.call(
+      'get_fleet_roster',
+      [u64(params.fleetId), u32(offset), u32(limit)],
+      options
+    );
     return (result as unknown[]).map((value) => String(value));
   }
 
   async configureSigners(params: FleetManagementTypes.ConfigureSignersParams, options?: ContractInvokeOptions): Promise<void> {
-    await this.invoker.call('configure_signers', [address(params.owner), u64(params.fleetId), params.signers.map(address), u32(params.threshold)], options);
+    const coSigners = params.coSigners || [];
+    await this.invoker.call('configure_signers', [address(params.owner), u64(params.fleetId), vec(params.signers.map(address)), u32(params.threshold), vec(coSigners.map(address))], options);
   }
 
   async getFleetSigners(fleetId: bigint, options?: ContractInvokeOptions): Promise<{ signers: string[]; threshold: number }> {
@@ -116,6 +200,6 @@ function decodePendingTreasury(value: unknown): PendingTreasuryChange {
   const change = value as Record<string, unknown>;
   return {
     treasury: String(change.treasury),
-    activatesAt: Number(change.activates_at),
+    activatesAt: BigInt(String(change.activates_at)),
   };
 }

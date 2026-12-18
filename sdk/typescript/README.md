@@ -10,6 +10,64 @@ Typed SDK for interacting with FaniLab smart contracts on Stellar Soroban.
 npm install @fanilab/sdk
 ```
 
+## Runtime Support
+
+The SDK declares its supported runtimes in `package.json` (`engines` and `browser`).
+
+| Runtime | Support | Notes |
+|---|---|---|
+| Node.js | `>=18` | Primary target. Uses the built-in `Buffer` and Node globals. |
+| Browsers | Best-effort | Requires the polyfills listed below. No dedicated browser bundle is shipped yet. |
+| Deno / Bun | Untested | May work with Node compatibility flags; not officially supported. |
+
+### Browser usage and required polyfills
+
+The SDK relies on Node globals (`Buffer`, `process`) and Node types. When bundling
+for the browser you must provide these polyfills:
+
+- `Buffer` — e.g. `buffer` package, exposed as a global or via your bundler's `ProvidePlugin`/`define`.
+- `process` — e.g. `process` package, or a minimal `{ env: {} }` shim.
+
+Example (webpack):
+
+```js
+const webpack = require('webpack');
+
+module.exports = {
+  plugins: [
+    new webpack.ProvidePlugin({
+      Buffer: ['buffer', 'Buffer'],
+      process: 'process/browser',
+    }),
+  ],
+  resolve: {
+    fallback: { buffer: require.resolve('buffer/') },
+  },
+};
+```
+
+Example (Vite):
+
+```js
+// vite.config.js
+export default {
+  define: { global: 'globalThis' },
+  resolve: { alias: { buffer: 'buffer' } },
+};
+```
+
+### Verifying the browser-safe import
+
+After configuring polyfills, confirm the SDK imports cleanly in a browser-like
+environment:
+
+```bash
+node -e "require('@fanilab/sdk'); console.log('sdk import ok')"
+```
+
+For a browser smoke check, import the package in your bundler entry and confirm
+the build succeeds without unresolved `Buffer`/`process` errors.
+
 ## SDK Status
 
 This package is currently a typed API preview, not a connected runtime client. The generated method signatures are present, but the underlying Soroban invocation layer is not complete in this repository snapshot. The examples below intentionally fail at runtime with a clear "not implemented" message rather than silently pretending a chain call happened.
@@ -20,13 +78,24 @@ This package is currently a typed API preview, not a connected runtime client. T
 |---|---|---|
 | EscrowClient | Preview-only | Type signatures and argument shapes are available; live invocation is not yet implemented in the checked-in example. |
 | DeliveryClient | Preview-only | Same as above for delivery methods and metadata payloads. |
+| DisputeResolutionClient | Preview-only | Dispute lifecycle, voting, and resolution methods are typed; live invocation is not yet implemented. |
+| IdentityReputationClient | Preview-only | Identity registration and reputation scoring methods are typed; live invocation is not yet implemented. |
+| FleetManagementClient | Preview-only | Fleet creation, membership, and driver management methods are typed; live invocation is not yet implemented. |
+| SettlementClient | Preview-only | Settlement batching and payout methods are typed; live invocation is not yet implemented. |
 
 ## Quick Start
 
 ### Initialize Clients
 
 ```typescript
-import { EscrowClient, DeliveryClient } from '@fanilab/sdk';
+import {
+  EscrowClient,
+  DeliveryClient,
+  DisputeResolutionClient,
+  IdentityReputationClient,
+  FleetManagementClient,
+  SettlementClient,
+} from '@fanilab/sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 
 const keypair = Keypair.fromSecret('SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
@@ -39,6 +108,10 @@ const invocation = {
 };
 const escrowClient = new EscrowClient('CABC...', invocation);
 const deliveryClient = new DeliveryClient('CBDE...', invocation);
+const disputeClient = new DisputeResolutionClient('CDIS...', invocation);
+const identityClient = new IdentityReputationClient('CIDN...', invocation);
+const fleetClient = new FleetManagementClient('CFLT...', invocation);
+const settlementClient = new SettlementClient('CSTL...', invocation);
 ```
 
 ### Create an Escrow
@@ -74,6 +147,87 @@ await client.releaseEscrow({
 const escrow = await client.getEscrow(BigInt(1));
 console.log(escrow.status); // EscrowStatus.Released
 console.log(escrow.amount); // BigInt(1_000_000_000)
+```
+
+### Raise and Resolve a Dispute
+
+```typescript
+import { DisputeResolutionClient } from '@fanilab/sdk';
+
+const disputeClient = new DisputeResolutionClient('CDIS...', invocation);
+
+// Open a dispute for a delivery
+await disputeClient.raiseDispute({
+  caller: 'GA123...',
+  deliveryId: BigInt(1),
+});
+
+// Resolve the dispute in favour of the driver
+await disputeClient.resolveDispute({
+  caller: 'GADMIN...',
+  deliveryId: BigInt(1),
+  releaseToDriver: true,
+});
+
+const dispute = await disputeClient.getDispute(BigInt(1));
+console.log(dispute.status); // DisputeStatus.Resolved
+```
+
+### Manage a Fleet
+
+```typescript
+import { FleetManagementClient } from '@fanilab/sdk';
+
+const fleetClient = new FleetManagementClient('CFLT...', invocation);
+
+// Create a fleet owned by the caller
+const fleetId = await fleetClient.createFleet({
+  owner: 'GA123...',
+  name: 'Downtown Couriers',
+});
+
+// Add a driver to the fleet
+await fleetClient.addDriver({
+  caller: 'GA123...',
+  fleetId,
+  driver: 'GC789...',
+});
+
+const fleet = await fleetClient.getFleet(fleetId);
+console.log(fleet.drivers); // ['GC789...']
+```
+
+## Error Handling
+
+The SDK surfaces contract failures as typed error enums so callers can branch on
+specific failure modes instead of parsing strings. Each client exports its own
+error enum (for example `EscrowError`, `DeliveryError`, `DisputeResolutionError`,
+`FleetManagementError`, and `SettlementError`).
+
+```typescript
+import { EscrowClient, EscrowError } from '@fanilab/sdk';
+
+try {
+  await client.releaseEscrow({ caller: 'GA123...', deliveryId: BigInt(1) });
+} catch (err) {
+  if (err instanceof EscrowError) {
+    switch (err.code) {
+      case EscrowErrorCode.Unauthorized:
+        console.error('Caller is not allowed to release this escrow');
+        break;
+      case EscrowErrorCode.EscrowNotFound:
+        console.error('No escrow exists for this delivery');
+        break;
+      case EscrowErrorCode.InvalidState:
+        console.error('Escrow is not in a releasable state');
+        break;
+      default:
+        throw err;
+    }
+  } else {
+    throw err;
+  }
+}
 ```
 
 ## API Reference
@@ -143,97 +297,4 @@ Resolve a dispute by splitting funds between sender and driver.
 Get the current platform fee in basis points.
 
 ##### `getAdmin(): Promise<string>`
-Get the admin address.
-
-##### `getEscrow(deliveryId: bigint): Promise<EscrowRecord>`
-Get an escrow record by delivery ID.
-
-##### `getEscrowsBySender(sender: string): Promise<bigint[]>`
-Get all escrow IDs for a sender.
-
-##### `getEscrowsByRecipient(recipient: string): Promise<bigint[]>`
-Get all escrow IDs for a recipient.
-
-##### `getEscrowsByDriver(driver: string): Promise<bigint[]>`
-Get all escrow IDs for a driver.
-
-### DeliveryClient
-
-#### Methods
-
-##### `init(escrowContractId: string, identityContractId: string, options?: ContractInvokeOptions): Promise<void>`
-Initialize the delivery contract.
-
-**Parameters:**
-- `escrowContractId`: Address of the escrow contract
-- `identityContractId`: Address of the identity contract
-
-##### `createDelivery(params: CreateDeliveryParams, options?: ContractInvokeOptions): Promise<bigint>`
-Create a new delivery.
-
-**Parameters:**
-- `params.sender`: Address creating the delivery
-- `params.recipient`: Address receiving delivery
-- `params.deliveryId`: Unique delivery identifier
-- `params.metadata`: Delivery metadata (location, items, notes, etc.)
-
-##### `assignDriver(params: AssignDriverParams, options?: ContractInvokeOptions): Promise<void>`
-Assign a driver to a delivery.
-
-**Parameters:**
-- `params.caller`: Authorized caller
-- `params.deliveryId`: Delivery identifier
-- `params.driver`: Driver address
-
-##### `confirmDelivery(params: ConfirmDeliveryParams, options?: ContractInvokeOptions): Promise<void>`
-Confirm that a delivery has been completed.
-
-**Parameters:**
-- `params.caller`: Recipient address
-- `params.deliveryId`: Delivery identifier
-
-##### `getDelivery(deliveryId: bigint): Promise<DeliveryRecord>`
-Get a delivery record.
-
-## Types
-
-All types are exported from the main package for use in your application:
-
-```typescript
-import {
-  EscrowStatus,
-  DeliveryStatus,
-  EscrowRecord,
-  DeliveryRecord,
-  ProtocolConfig,
-} from '@fanilab/sdk';
-```
-
-## Error Handling
-
-The SDK propagates contract errors with detailed messages:
-
-```typescript
-try {
-  await client.releaseEscrow({
-    caller: 'GA123...',
-    deliveryId: BigInt(999),
-  });
-} catch (error) {
-  console.error('Failed to release escrow:', error.message);
-}
-```
-
-## Testing
-
-```bash
-npm run test
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](../../CONTRIBUTING.md) for contribution guidelines.
-
-## License
-
-MIT
+Get the admin addr

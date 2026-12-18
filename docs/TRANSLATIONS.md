@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Simplified Chinese (zh-Hans)
+- [ERROR_CODES.md](zh-Hans/ERROR_CODES.md) - 简体中文
+- [GOVERNANCE.md](zh-Hans/GOVERNANCE.md) - 简体中文
+- [MIGRATION_GUIDE.md](zh-Hans/MIGRATION_GUIDE.md) - 简体中文
+- [DEPLOYMENT.md](zh-Hans/DEPLOYMENT.md) - 简体中文
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -32,8 +39,13 @@ docs/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── zh-Hans/
+    ├── ERROR_CODES.md    # Simplified Chinese translation
+    ├── GOVERNANCE.md     # Simplified Chinese translation
+    ├── MIGRATION_GUIDE.md # Simplified Chinese translation
+    └── DEPLOYMENT.md     # Simplified Chinese translation
 ```
 
 ## Contributing Translations
@@ -71,7 +83,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Spanish  | ❌     | ❌           | ❌         | Needed |
 | Arabic   | ❌     | ❌           | ❌         | Needed |
-| Mandarin | ❌     | ❌           | ❌         | Needed |
+| Mandarin (zh-Hans) | ❌ | ❌      | ✅         | In Progress |
 
 ## Language Selection
 
@@ -80,6 +92,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Simplified Chinese**: [阅读简体中文版错误代码参考](zh-Hans/ERROR_CODES.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

@@ -432,3 +432,6 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-952 -->
 - #952: SDK: Provide a serialized invite_accepted event compatibility fixture
+
+<!-- handsoff-issue-953 -->
+- #953: SDK: Provide a serialized driver_removed event compatibility fixture

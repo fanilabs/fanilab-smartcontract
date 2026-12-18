@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Simplified Chinese (zh-Hans)
+- [README.md](zh-Hans/README.md) - 简体中文
+- [CONTRIBUTING.md](zh-Hans/CONTRIBUTING.md) - 简体中文
+- [API.md](zh-Hans/API.md) - 简体中文
+- [sdk/typescript/README.md](zh-Hans/sdk/typescript/README.md) - 简体中文
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -28,12 +35,20 @@ Translated documentation is organized by language code in the `docs/` directory:
 docs/
 ├── README.md              # English (master)
 ├── CONTRIBUTING.md        # English (master)
+├── API.md                 # English (master)
 ├── fr/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── zh-Hans/
+    ├── README.md         # Simplified Chinese translation
+    ├── CONTRIBUTING.md   # Simplified Chinese translation
+    ├── API.md            # Simplified Chinese translation
+    └── sdk/
+        └── typescript/
+            └── README.md # Simplified Chinese translation
 ```
 
 ## Contributing Translations
@@ -71,7 +86,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Spanish  | ❌     | ❌           | ❌         | Needed |
 | Arabic   | ❌     | ❌           | ❌         | Needed |
-| Mandarin | ❌     | ❌           | ❌         | Needed |
+| Simplified Chinese | ✅ | ✅     | ✅         | In Progress |
 
 ## Language Selection
 
@@ -80,6 +95,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Simplified Chinese**: [阅读简体中文版](zh-Hans/README.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

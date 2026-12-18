@@ -435,3 +435,6 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-960 -->
 - #960: SDK: Provide a serialized evidence_added event compatibility fixture
+
+<!-- handsoff-issue-961 -->
+- #961: SDK: Provide a serialized dispute_resolved_refund event compatibility fixture

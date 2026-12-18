@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Arabic (ar)
+- [TRANSLATIONS.md](ar/TRANSLATIONS.md) - العربية
+- [Smart Contract Architecture](ar/architecture/smart-contract-architecture.md) - العربية
+- [Escrow Design](ar/contract-design/escrow-design.md) - العربية
+- [Delivery Protocol](ar/protocol/delivery-protocol.md) - العربية
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -32,8 +39,16 @@ docs/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── ar/
+    ├── TRANSLATIONS.md                       # Arabic translation of this file
+    ├── architecture/
+    │   └── smart-contract-architecture.md   # Arabic translation
+    ├── contract-design/
+    │   └── escrow-design.md                 # Arabic translation
+    └── protocol/
+        └── delivery-protocol.md             # Arabic translation
 ```
 
 ## Contributing Translations
@@ -70,7 +85,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Spanish  | ❌     | ❌           | ❌         | Needed |
-| Arabic   | ❌     | ❌           | ❌         | Needed |
+| Arabic   | ❌     | ❌           | ✅         | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
 ## Language Selection
@@ -80,6 +95,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Arabic**: [قراءة بالعربية](ar/TRANSLATIONS.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations
@@ -89,9 +105,9 @@ All translation files use UTF-8 encoding to support special characters and diacr
 
 ### Terminology
 Technical terms are generally preserved in English where they are widely recognized:
-- "Smart Contract" / "Contrat Intelligent" / "Contrato Inteligente" / "Mkataba Akili"
-- "Escrow" / "Depot en Caution" / "Depósito em Caução" / "Uhifadhi"
-- "Blockchain" / "Blockchain" / "Blockchain" / "Blockchain"
+- "Smart Contract" / "Contrat Intelligent" / "Contrato Inteligente" / "Mkataba Akili" / "العقد الذكي"
+- "Escrow" / "Depot en Caution" / "Depósito em Caução" / "Uhifadhi" / "الضمان (Escrow)"
+- "Blockchain" / "Blockchain" / "Blockchain" / "Blockchain" / "سلسلة الكتل (Blockchain)"
 
 ### Community Review
 Translations are reviewed by native speakers when possible to ensure quality and accuracy.

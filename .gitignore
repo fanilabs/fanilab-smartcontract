@@ -15,7 +15,30 @@ Cargo.lock
 *.lib
 *.rsp
 
-# Soroban test snapshots
+# Soroban test snapshots (emitted by `#[contracttestfn]` / test env assertions)
 test_snapshots/
+**/test_snapshots/
 # proptest failure-seed files
 **/proptest-regressions/
+
+# Node / TypeScript SDK artifacts
+node_modules/
+**/node_modules/
+.npm/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.nyc_output/
+coverage/
+**/coverage/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+
+# Local environment and logs (never commit secrets)
+.env
+.env.local
+*.log

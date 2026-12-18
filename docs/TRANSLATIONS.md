@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Arabic (ar)
+- [UPGRADE_GUIDE.md](ar/UPGRADE_GUIDE.md) - العربية
+- [TESTING.md](ar/TESTING.md) - العربية
+- [SDK_DEPENDENCY_POLICY.md](ar/SDK_DEPENDENCY_POLICY.md) - العربية
+- [architecture/event-system.md](ar/architecture/event-system.md) - العربية
+- Contributions welcome for additional translations
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -32,8 +39,14 @@ docs/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── ar/
+    ├── UPGRADE_GUIDE.md             # Arabic translation
+    ├── TESTING.md                   # Arabic translation
+    ├── SDK_DEPENDENCY_POLICY.md     # Arabic translation
+    └── architecture/
+        └── event-system.md          # Arabic translation
 ```
 
 ## Contributing Translations
@@ -70,7 +83,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Spanish  | ❌     | ❌           | ❌         | Needed |
-| Arabic   | ❌     | ❌           | ❌         | Needed |
+| Arabic   | ❌     | ❌           | ✅         | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
 ## Language Selection
@@ -80,6 +93,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
+- **Arabic**: [اقرأ بالعربية](ar/UPGRADE_GUIDE.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

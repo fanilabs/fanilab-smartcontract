@@ -429,3 +429,6 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-739 -->
 - #739: Add real ScVal fixtures to client decoder tests
+
+<!-- handsoff-issue-952 -->
+- #952: SDK: Provide a serialized invite_accepted event compatibility fixture

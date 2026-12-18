@@ -5,9 +5,35 @@
   "description": "TypeScript SDK for FaniLab smart contracts on Stellar Soroban",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "browser": "./dist/index.js",
+      "node": {
+        "import": "./dist/index.js",
+        "require": "./dist/index.js"
+      },
+      "import": "./dist/index.js",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "browser": "dist/index.js",
+  "sideEffects": false,
   "scripts": {
-    "build": "tsc",
-    "test": "jest",
+    "clean": "node scripts/clean.mjs",
+    "build": "npm run clean && tsc --project tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test:clean-build": "node scripts/verify-clean-build.mjs",
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
+    "smoke:browser": "node scripts/browser-import-smoke.mjs",
     "prepare": "npm run build"
   },
   "keywords": [
@@ -20,16 +46,16 @@
   "author": "FaniLab",
   "license": "MIT",
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.0.1"
+    "@stellar/stellar-sdk": "^17.2.1"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/node": "^26.3.0",
-    "jest": "^30.5.0",
+    "@types/node": "^26.6.3",
+    "jest": "^30.5.2",
     "typescript": "^5.0.0",
-    "ts-jest": "^29.0.0"
+    "ts-jest": "^29.4.14"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   }
 }

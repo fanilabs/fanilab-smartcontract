@@ -1,5 +1,11 @@
 export interface InitParams {
   admin: string;
+  escrowContract: string;
+}
+
+export interface SetDriverPreferenceParams {
+  driver: string;
+  toToken: string;
 }
 
 export interface ExecuteSettlementSwapParams {
@@ -9,4 +15,6 @@ export interface ExecuteSettlementSwapParams {
   recipient: string;
   amount: bigint;
   minAmountOut: bigint;
+  /** Absolute Unix timestamp (seconds) after which the swap is rejected. */
+  deadline: bigint;
 }

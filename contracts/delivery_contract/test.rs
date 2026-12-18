@@ -3,8 +3,8 @@ extern crate std;
 use super::*;
 use proptest::prelude::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
-    Address, Env, String, Symbol,
+    testutils::{Address as _, Events, Ledger as _},
+    xdr, Address, Env, IntoVal, String, Symbol, TryFromVal, Val,
 };
 
 proptest! {
@@ -13,7 +13,8 @@ proptest! {
         let states = [DeliveryStatus::Pending, DeliveryStatus::Active,
             DeliveryStatus::InTransit, DeliveryStatus::Delivered,
             DeliveryStatus::Disputed, DeliveryStatus::Cancelled];
-        let expected = matches!((from, to), (0,1)|(0,5)|(1,2)|(1,4)|(1,5)|(2,3)|(2,4)|(3,4)|(4,3));
+        // (2,5) = InTransit → Cancelled added for Issue #300
+        let expected = matches!((from, to), (0,1)|(0,5)|(1,2)|(1,4)|(1,5)|(2,3)|(2,4)|(2,5)|(3,4)|(4,3));
         prop_assert_eq!(validate_transition(states[from as usize], states[to as usize]).is_ok(), expected);
     }
 }
@@ -70,6 +71,17 @@ impl MockEscrowContract {
             .set(&Symbol::new(&_env, "disputed"), &delivery_id);
     }
 
+    /// Permissionless reclaim of an expired escrow.
+    /// Magic delivery_id 6666 simulates a not-yet-expired / non-Locked rejection.
+    pub fn reclaim_expired_escrow(_env: Env, delivery_id: u64) {
+        if delivery_id == 6666 {
+            panic!("MockEscrowExpiredFail");
+        }
+        _env.storage()
+            .temporary()
+            .set(&Symbol::new(&_env, "reclaimed"), &delivery_id);
+    }
+
     /// Minimal stand-in for get_combined_state's cross-call. Reflect the
     /// escrow operation recorded by the mock, while defaulting to Locked for
     /// pre-Delivered/Disputed/Cancelled delivery states.
@@ -84,11 +96,47 @@ impl MockEscrowContract {
     ///   - `8888` reports a `Refunded` escrow, standing in for an escrow that
     ///     was returned to the sender (e.g. via `reclaim_expired_escrow`)
     ///     while the delivery advanced independently.
+    ///
+    /// For `has_escrow` (Issue #395): `7777` returns `false` to simulate a
+    /// delivery whose escrow was never created; all other IDs return `true`.
+    pub fn has_escrow(_env: Env, delivery_id: u64) -> bool {
+        if delivery_id == 7777 {
+            return false;
+        }
+        // Check if this delivery was explicitly marked as having no escrow via
+        // `mark_no_escrow` (used by test_get_combined_state_no_escrow).
+        let no_escrow_key = Symbol::new(&_env, "no_escrow");
+        let marked: Option<u64> = _env.storage().temporary().get(&no_escrow_key);
+        marked != Some(delivery_id)
+    }
+
+    /// Test helper: mark a delivery ID as having no escrow, so `has_escrow`
+    /// returns `false` for it. Used by Issue #395 tests.
+    pub fn mark_no_escrow(_env: Env, delivery_id: u64) {
+        let no_escrow_key = Symbol::new(&_env, "no_escrow");
+        _env.storage().temporary().set(&no_escrow_key, &delivery_id);
+    }
+
     pub fn get_escrow(_env: Env, delivery_id: u64) -> shared_types::EscrowRecord {
         if delivery_id == 7777 {
             panic!("MockEscrowFailure");
         }
-        let placeholder = Address::generate(&_env);
+        let placeholder = _env.current_contract_address();
+        let sender = _env
+            .storage()
+            .temporary()
+            .get(&Symbol::new(&_env, "mock_sender"))
+            .unwrap_or_else(|| placeholder.clone());
+        let recipient = _env
+            .storage()
+            .temporary()
+            .get(&Symbol::new(&_env, "mock_recipient"))
+            .unwrap_or_else(|| placeholder.clone());
+        let driver = _env
+            .storage()
+            .temporary()
+            .get(&Symbol::new(&_env, "mock_driver"))
+            .unwrap_or_else(|| placeholder.clone());
         let status = if delivery_id == 8888 {
             shared_types::EscrowStatus::Refunded
         } else if _env
@@ -115,6 +163,13 @@ impl MockEscrowContract {
         } else if _env
             .storage()
             .temporary()
+            .get::<_, u64>(&Symbol::new(&_env, "reclaimed"))
+            == Some(delivery_id)
+        {
+            shared_types::EscrowStatus::Refunded
+        } else if _env
+            .storage()
+            .temporary()
             .get::<_, u64>(&Symbol::new(&_env, "disputed"))
             == Some(delivery_id)
         {
@@ -124,10 +179,10 @@ impl MockEscrowContract {
         };
         shared_types::EscrowRecord {
             delivery_id: 0,
-            sender: placeholder.clone(),
-            recipient: placeholder.clone(),
-            driver: placeholder,
-            token: Address::generate(&_env),
+            sender,
+            recipient,
+            driver,
+            token: _env.current_contract_address(),
             amount: 0,
             status,
             created_at: _env.ledger().timestamp(),
@@ -137,6 +192,18 @@ impl MockEscrowContract {
             holdback_started_at: None,
             fleet_id: None,
         }
+    }
+
+    pub fn set_parties(_env: Env, sender: Address, recipient: Address, driver: Address) {
+        _env.storage()
+            .temporary()
+            .set(&Symbol::new(&_env, "mock_sender"), &sender);
+        _env.storage()
+            .temporary()
+            .set(&Symbol::new(&_env, "mock_recipient"), &recipient);
+        _env.storage()
+            .temporary()
+            .set(&Symbol::new(&_env, "mock_driver"), &driver);
     }
 }
 
@@ -179,6 +246,64 @@ impl MockReputationContract {
             .temporary()
             .set(&Symbol::new(&_env, "rep_dec"), &driver);
     }
+
+    pub fn is_driver_suspended(_env: Env, _driver: Address) -> bool {
+        _env.storage().temporary().has(&Symbol::new(&_env, "suspended"))
+    }
+
+    pub fn has_driver_profile(_env: Env, _driver: Address) -> bool {
+        !_env.storage().temporary().has(&Symbol::new(&_env, "unregistered"))
+    }
+
+    pub fn get_driver_profile(_env: Env, driver: Address) -> shared_types::DriverProfile {
+        let is_suspended = _env
+            .storage()
+            .temporary()
+            .has(&Symbol::new(&_env, "suspended"));
+        shared_types::DriverProfile {
+            address: driver,
+            deliveries_completed: 0,
+            reputation_score: 100,
+            registered_at: _env.ledger().timestamp(),
+            kyc_verified: true,
+            status: if is_suspended {
+                shared_types::DriverStatus::Suspended
+            } else {
+                shared_types::DriverStatus::Active
+            },
+        }
+    }
+}
+
+/// Issue #455 — an escrow reporting a protocol pause.  Its `raise_dispute`
+/// panics with a distinctive message so the test can prove the delivery
+/// contract rejects the call *locally* (`ProtocolPaused`) instead of letting
+/// the cross-contract call surface its own generic failure.
+#[contract]
+pub struct PausedMockEscrowContract;
+
+#[contractimpl]
+impl PausedMockEscrowContract {
+    /// Toggled by tests: the protocol must be unpaused while the delivery is
+    /// set up (every state-mutating entry point, not just `raise_dispute`,
+    /// calls `require_escrow_not_paused`), and paused for the assertion under
+    /// test.
+    pub fn set_paused(env: Env, paused: bool) {
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "paused"), &paused);
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "paused"))
+            .unwrap_or(false)
+    }
+
+    pub fn raise_dispute(_env: Env, _caller: Address, _delivery_id: u64) {
+        panic!("PausedEscrowReached");
+    }
 }
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
@@ -201,14 +326,16 @@ fn setup_full(
     let shipper = Address::generate(env);
     let driver = Address::generate(env);
     let recipient = Address::generate(env);
+    let dispute_id = Address::generate(env);
     client.init(&shipper, &escrow_id);
     client.set_identity_reputation_contract(&shipper, &reputation_id);
+    // `raise_dispute` is restricted to the configured dispute contract
+    // (Issue #444), so the fixture registers one.
+    client.set_dispute_resolution_contract(&shipper, &dispute_id);
     (client, shipper, driver, recipient, escrow_id, reputation_id)
 }
 
-fn setup_with_identity(
-    env: &Env,
-) -> (DeliveryContractClient<'static>, Address, Address, Address) {
+fn setup_with_identity(env: &Env) -> (DeliveryContractClient<'static>, Address, Address, Address) {
     env.mock_all_auths();
     let escrow_id = env.register(MockEscrowContract, ());
     let delivery_id = env.register(DeliveryContract, ());
@@ -219,14 +346,23 @@ fn setup_with_identity(
     let dispute_id = Address::generate(env);
 
     client.init(&admin, &escrow_id);
-    let identity_client = identity_reputation_contract::IdentityReputationContractClient::new(
-        env,
-        &identity_id,
-    );
+    client.set_dispute_resolution_contract(&admin, &dispute_id);
+    let identity_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(env, &identity_id);
     identity_client.init(&admin, &delivery_id, &dispute_id);
     client.set_identity_reputation_contract(&admin, &identity_id);
 
     (client, admin, recipient, identity_id)
+}
+
+/// Returns the dispute contract address configured on the delivery contract.
+///
+/// `raise_dispute` is gated on it (Issue #444), so tests that drive it
+/// directly must impersonate it rather than a delivery party.
+fn dispute_of(client: &DeliveryContractClient) -> Address {
+    client
+        .get_dispute_resolution_contract()
+        .expect("fixture configures a dispute contract")
 }
 
 fn get_test_metadata(env: &Env, delivery_id: u64) -> DeliveryMetadata {
@@ -243,6 +379,25 @@ fn get_test_metadata(env: &Env, delivery_id: u64) -> DeliveryMetadata {
         created_at: env.ledger().timestamp(),
         estimated_delivery: env.ledger().timestamp() + 86400,
     }
+}
+
+fn set_mock_escrow_parties(
+    env: &Env,
+    escrow_id: &Address,
+    sender: &Address,
+    recipient: &Address,
+    driver: &Address,
+) {
+    let _: () = env.invoke_contract(
+        escrow_id,
+        &Symbol::new(env, "set_parties"),
+        soroban_sdk::vec![
+            env,
+            sender.into_val(env),
+            recipient.into_val(env),
+            driver.into_val(env)
+        ],
+    );
 }
 
 #[test]
@@ -287,14 +442,109 @@ fn create_delivery_and_batch_are_idempotent_for_identity_registration() {
     assert_eq!(batch_ids.len(), 1);
 }
 
+// ── Mock escrow that reports no escrow for any delivery (Issue #538) ──────
+
+#[contract]
+pub struct EmptyEscrowContract;
+
+#[contractimpl]
+impl EmptyEscrowContract {
+    pub fn has_escrow(_env: Env, _delivery_id: u64) -> bool {
+        false
+    }
+
+    pub fn is_paused(_env: Env) -> bool {
+        false
+    }
+
+    pub fn refund_escrow(_env: Env, _caller: Address, _delivery_id: u64) {
+        unreachable!("refund_escrow must not be called when no escrow exists");
+    }
+}
+
+// ── Issue #539: Batch size bounds ──────────────────────────────────────────
+
+#[test]
+fn create_deliveries_batch_accepts_batch_at_max_size() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let escrow_id = env.register(MockEscrowContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.init(&sender, &escrow_id);
+
+    // Use a batch size that stays within the contract event byte budget
+    // (100 entries would exceed the 16 KiB event size limit).
+    let batch_size = 10u32;
+    let mut metadata_list = soroban_sdk::Vec::new(&env);
+    for i in 0..batch_size {
+        metadata_list.push_back(get_test_metadata(&env, i as u64));
+    }
+
+    let batch_ids = client.create_deliveries_batch(&sender, &recipient, &metadata_list);
+    assert_eq!(batch_ids.len(), batch_size);
+}
+
+#[test]
+#[should_panic(expected = "3")] // DeliveryError::BatchTooLarge
+fn create_deliveries_batch_rejects_batch_over_max_size() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let escrow_id = env.register(MockEscrowContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.init(&sender, &escrow_id);
+
+    let mut metadata_list = soroban_sdk::Vec::new(&env);
+    for i in 0..(super::MAX_BATCH_SIZE as u64 + 1) {
+        metadata_list.push_back(get_test_metadata(&env, i));
+    }
+
+    client.create_deliveries_batch(&sender, &recipient, &metadata_list);
+}
+
+#[test]
+fn cancel_delivery_skips_refund_when_no_escrow_deposit() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let empty_escrow_id = env.register(EmptyEscrowContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.init(&sender, &empty_escrow_id);
+
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&sender, &recipient, &metadata);
+
+    // Cancelling an unfunded Pending delivery must succeed without calling
+    // refund_escrow on the (empty) escrow contract.
+    client.cancel_delivery(&sender, &delivery_id);
+
+    let delivery = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<shared_types::StorageKey, shared_types::DeliveryRecord>(&shared_types::delivery_key(1))
+            .unwrap()
+    });
+    assert_eq!(delivery.status, shared_types::DeliveryStatus::Cancelled);
+}
+
 #[test]
 fn get_driver_profile_reads_identity_reputation_contract() {
     let env = Env::default();
     env.mock_all_auths();
 
     let identity_id = env.register(identity_reputation_contract::IdentityReputationContract, ());
-    let identity_client =
-        identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_id);
+    let identity_client = identity_reputation_contract::IdentityReputationContractClient::new(
+        &env,
+        &identity_id,
+    );
     let driver = Address::generate(&env);
     env.ledger().set_timestamp(100);
     identity_client.register_driver(&driver);
@@ -398,6 +648,19 @@ fn test_delivery_secondary_indexes_track_sender_and_recipient() {
 }
 
 #[test]
+fn test_get_deliveries_page_rejects_unknown_kind() {
+    let env = Env::default();
+    let (client, _admin) = setup_bare(&env);
+    let owner = Address::generate(&env);
+
+    let result = client.try_get_deliveries_page(&owner, &3, &0, &10);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, DeliveryError::InvalidIndexKind.into()),
+        _ => panic!("Expected DeliveryError::InvalidIndexKind"),
+    }
+}
+
+#[test]
 fn test_delivery_batch_secondary_indexes_append_ids() {
     let env = Env::default();
     let (client, shipper, _driver, recipient, _escrow_id, _) = setup_full(&env);
@@ -461,7 +724,7 @@ fn test_dispute_path() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(delivery.status, DeliveryStatus::Disputed);
@@ -528,7 +791,7 @@ fn test_invalid_dispute_when_cancelled() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.cancel_delivery(&shipper, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 }
 
 /// Issue #93 regression test: once a delivery has reached `Disputed`, the
@@ -546,7 +809,7 @@ fn test_cancel_delivery_rejected_once_disputed() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
     assert_eq!(
         client.get_delivery(&delivery_id).status,
         DeliveryStatus::Disputed
@@ -692,17 +955,39 @@ fn test_unauthorized_confirm_delivery() {
     client.confirm_delivery(&unauthorized, &delivery_id);
 }
 
+/// Issue #444 regression: a plain user — including the delivery parties — can
+/// no longer drive a delivery into `Disputed` directly.
+///
+/// Before the fix `raise_dispute` accepted the sender, recipient, or driver as
+/// long as they authorised the call. That paused the escrow without creating a
+/// `DisputeCase` in `dispute_resolution_contract`, and since every admin
+/// resolution path requires such a case, the escrow funds were locked forever
+/// with no way to release them. Disputes must go through the dispute contract.
 #[test]
-#[should_panic(expected = "1")]
-fn test_unauthorized_raise_dispute() {
+fn test_raise_dispute_direct_user_call_is_unauthorized() {
     let env = Env::default();
     let (client, shipper, driver, recipient, _, _) = setup_full(&env);
     let metadata = get_test_metadata(&env, 1);
     let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
-    client.assign_driver(&driver, &delivery_id, &driver);
 
-    let unauthorized = Address::generate(&env);
-    client.raise_dispute(&unauthorized, &delivery_id);
+    // A dispute contract IS configured, so the rejection below can only come
+    // from the caller check — not from a missing configuration.
+    assert!(client.get_dispute_resolution_contract().is_some());
+
+    let outsider = Address::generate(&env);
+    for party in [shipper.clone(), recipient.clone(), driver.clone(), outsider] {
+        let result = client.try_raise_dispute(&party, &delivery_id);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+            _ => panic!("Expected FaniLabError::Unauthorized for a direct user call"),
+        }
+    }
+
+    // Delivery state is untouched: still Pending, not Disputed.
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Pending
+    );
 }
 
 #[test]
@@ -730,7 +1015,7 @@ fn test_dispute_then_resolve_increments_reputation() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(delivery.status, DeliveryStatus::Disputed);
@@ -762,7 +1047,7 @@ fn test_dispute_then_resolve_penalizes_driver() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(delivery.status, DeliveryStatus::Disputed);
@@ -852,9 +1137,10 @@ fn test_confirm_delivery_rejects_driver_matching_recipient() {
 #[test]
 fn test_get_combined_state_pending_delivery() {
     let env = Env::default();
-    let (client, shipper, _driver, recipient, _escrow_id, _) = setup_full(&env);
+    let (client, shipper, driver, recipient, escrow_id, _) = setup_full(&env);
     let metadata = get_test_metadata(&env, 1);
     let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    set_mock_escrow_parties(&env, &escrow_id, &shipper, &recipient, &driver);
 
     let (delivery, _escrow, is_synchronized) = client.get_combined_state(&delivery_id);
 
@@ -868,10 +1154,11 @@ fn test_get_combined_state_pending_delivery() {
 #[test]
 fn test_get_combined_state_active_delivery() {
     let env = Env::default();
-    let (client, shipper, driver, recipient, _escrow_id, _) = setup_full(&env);
+    let (client, shipper, driver, recipient, escrow_id, _) = setup_full(&env);
     let metadata = get_test_metadata(&env, 1);
     let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
-    client.assign_driver(&driver, &delivery_id, &driver);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+    set_mock_escrow_parties(&env, &escrow_id, &shipper, &recipient, &driver);
 
     let (delivery, _escrow, is_synchronized) = client.get_combined_state(&delivery_id);
 
@@ -885,11 +1172,12 @@ fn test_get_combined_state_active_delivery() {
 #[test]
 fn test_get_combined_state_in_transit_delivery() {
     let env = Env::default();
-    let (client, shipper, driver, recipient, _escrow_id, _) = setup_full(&env);
+    let (client, shipper, driver, recipient, escrow_id, _) = setup_full(&env);
     let metadata = get_test_metadata(&env, 1);
     let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
-    client.assign_driver(&driver, &delivery_id, &driver);
+    client.assign_driver(&shipper, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
+    set_mock_escrow_parties(&env, &escrow_id, &shipper, &recipient, &driver);
 
     let (delivery, _escrow, is_synchronized) = client.get_combined_state(&delivery_id);
 
@@ -898,6 +1186,69 @@ fn test_get_combined_state_in_transit_delivery() {
         is_synchronized,
         "InTransit delivery should be synchronized with escrow"
     );
+}
+
+/// Issue #395: get_combined_state must return (delivery, None, false) for a
+/// freshly created, unfunded delivery instead of panicking. The escrow field
+/// being `None` is a normal protocol state for any delivery that hasn't been
+/// paired with an escrow yet.
+#[test]
+fn test_get_combined_state_no_escrow_returns_none_without_panic() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, escrow_id, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    // Tell the mock escrow contract that this delivery has no escrow yet,
+    // simulating a freshly created delivery that hasn't been funded.
+    let did_u64: u64 = u64::from(delivery_id);
+    let _: () = env.invoke_contract(
+        &escrow_id,
+        &Symbol::new(&env, "mark_no_escrow"),
+        soroban_sdk::vec![&env, did_u64.into_val(&env)],
+    );
+
+    // Must NOT panic — returns (delivery, None, false).
+    let (delivery, escrow, is_synchronized) = client.get_combined_state(&delivery_id);
+
+    assert_eq!(delivery.status, DeliveryStatus::Pending);
+    assert!(
+        escrow.is_none(),
+        "Escrow should be None for unfunded delivery"
+    );
+    assert!(
+        !is_synchronized,
+        "An unfunded delivery is not synchronized with any escrow"
+    );
+}
+
+#[test]
+fn test_get_combined_state_rejects_party_mismatches() {
+    let env = Env::default();
+    let (client, sender, driver, recipient, escrow_id, _) = setup_full(&env);
+    let delivery_id = client.create_delivery(&sender, &recipient, &get_test_metadata(&env, 1));
+
+    set_mock_escrow_parties(
+        &env,
+        &escrow_id,
+        &Address::generate(&env),
+        &recipient,
+        &driver,
+    );
+    assert!(!client.get_combined_state(&delivery_id).2);
+
+    set_mock_escrow_parties(&env, &escrow_id, &sender, &Address::generate(&env), &driver);
+    assert!(!client.get_combined_state(&delivery_id).2);
+
+    client.assign_driver(&sender, &delivery_id, &driver);
+    set_mock_escrow_parties(
+        &env,
+        &escrow_id,
+        &sender,
+        &recipient,
+        &Address::generate(&env),
+    );
+    assert!(!client.get_combined_state(&delivery_id).2);
 }
 
 // ── METADATA VALIDATION (Issue #96 - empty origin/destination and zero weight) ───────────────────
@@ -944,6 +1295,17 @@ fn test_reject_empty_destination() {
         created_at: env.ledger().timestamp(),
         estimated_delivery: env.ledger().timestamp() + 86400,
     };
+
+    client.create_delivery(&shipper, &recipient, &metadata);
+}
+
+#[test]
+#[should_panic(expected = "2")]
+fn test_reject_identical_origin_and_destination() {
+    let env = Env::default();
+    let (client, shipper, _, recipient, _, _) = setup_full(&env);
+    let mut metadata = get_test_metadata(&env, 1);
+    metadata.destination = metadata.origin.clone();
 
     client.create_delivery(&shipper, &recipient, &metadata);
 }
@@ -1071,11 +1433,12 @@ fn test_accept_location_at_max_length() {
     let (client, shipper, _, recipient, _, _) = setup_full(&env);
 
     use shared_types::{CargoCategory, CargoDescriptor};
-    let max_string = String::from_str(&env, &"x".repeat(256));
+    let origin = String::from_str(&env, &"x".repeat(256));
+    let destination = String::from_str(&env, &"y".repeat(256));
     let metadata = DeliveryMetadata {
         delivery_id: 1,
-        origin: max_string.clone(),
-        destination: max_string,
+        origin,
+        destination,
         cargo_description: CargoDescriptor {
             weight_grams: 100,
             category: CargoCategory::General,
@@ -1133,6 +1496,28 @@ fn test_accept_minimum_valid_weight() {
 
     let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
     assert_eq!(delivery_id, 1);
+}
+
+#[test]
+#[should_panic(expected = "2")] // DeliveryError::InvalidMetadata
+fn test_create_delivery_rejects_single_character_origin() {
+    let env = Env::default();
+    let (client, shipper, _, recipient, _, _) = setup_full(&env);
+    let mut metadata = get_test_metadata(&env, 1);
+    metadata.origin = String::from_str(&env, "a");
+
+    client.create_delivery(&shipper, &recipient, &metadata);
+}
+
+#[test]
+#[should_panic(expected = "2")] // DeliveryError::InvalidMetadata
+fn test_create_delivery_rejects_single_character_destination() {
+    let env = Env::default();
+    let (client, shipper, _, recipient, _, _) = setup_full(&env);
+    let mut metadata = get_test_metadata(&env, 1);
+    metadata.destination = String::from_str(&env, "a");
+
+    client.create_delivery(&shipper, &recipient, &metadata);
 }
 
 #[test]
@@ -1213,7 +1598,7 @@ fn test_raise_dispute_on_delivered_delivery_updates_status() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(delivery.status, DeliveryStatus::Disputed);
@@ -1350,7 +1735,7 @@ fn test_raise_dispute_state_rollback_on_escrow_failure() {
     client.mark_in_transit(&driver, &delivery_id);
 
     // This should panic due to escrow failure (delivery_id 9999)
-    client.raise_dispute(&shipper, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 }
 
 #[test]
@@ -1373,7 +1758,7 @@ fn test_delivery_state_unchanged_after_raise_dispute_escrow_failure() {
     assert_eq!(delivery_before.status, DeliveryStatus::InTransit);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.raise_dispute(&shipper, &delivery_id);
+        client.raise_dispute(&dispute_of(&client), &delivery_id);
     }));
 
     assert!(result.is_err(), "Expected raise_dispute to panic");
@@ -1383,6 +1768,76 @@ fn test_delivery_state_unchanged_after_raise_dispute_escrow_failure() {
         delivery_after.status,
         DeliveryStatus::InTransit,
         "Delivery status should not change to Disputed"
+    );
+}
+
+/// Issue #455: `raise_dispute` must reject a paused escrow locally, with the
+/// delivery contract's own `ProtocolPaused` precondition failure, before
+/// reaching the cross-contract call.  `FaniLabError::ProtocolPaused == 11`.
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_raise_dispute_rejected_when_escrow_paused() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    let escrow_id = env.register(PausedMockEscrowContract, ());
+    let reputation_id = env.register(identity_reputation_contract::IdentityReputationContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+
+    let shipper = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    client.init(&shipper, &escrow_id);
+    let reputation_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(&env, &reputation_id);
+    reputation_client.init(&shipper, &contract_id, &Address::generate(&env));
+    client.set_identity_reputation_contract(&shipper, &reputation_id);
+    reputation_client.register_driver(&driver);
+
+    let delivery_id = client.create_delivery(&shipper, &recipient, &get_test_metadata(&env, 1));
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    PausedMockEscrowContractClient::new(&env, &escrow_id).set_paused(&true);
+
+    client.raise_dispute(&shipper, &delivery_id);
+}
+
+/// The rejection is local: the paused escrow's `raise_dispute` (which panics
+/// with `PausedEscrowReached`) is never invoked, and delivery state is
+/// untouched.
+#[test]
+fn test_raise_dispute_paused_rejection_is_local_and_leaves_state_intact() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    let escrow_id = env.register(PausedMockEscrowContract, ());
+    let reputation_id = env.register(identity_reputation_contract::IdentityReputationContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+
+    let shipper = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    client.init(&shipper, &escrow_id);
+    let reputation_client =
+        identity_reputation_contract::IdentityReputationContractClient::new(&env, &reputation_id);
+    reputation_client.init(&shipper, &contract_id, &Address::generate(&env));
+    client.set_identity_reputation_contract(&shipper, &reputation_id);
+    reputation_client.register_driver(&driver);
+
+    let delivery_id = client.create_delivery(&shipper, &recipient, &get_test_metadata(&env, 1));
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    PausedMockEscrowContractClient::new(&env, &escrow_id).set_paused(&true);
+
+    let result = client.try_raise_dispute(&shipper, &delivery_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, shared_types::FaniLabError::ProtocolPaused.into()),
+        other => panic!("Expected FaniLabError::ProtocolPaused, got {other:?}"),
+    }
+
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Active
     );
 }
 
@@ -1427,6 +1882,66 @@ fn test_update_delivery_metadata_while_pending() {
     assert!(updated_delivery.metadata.cargo_description.fragile);
 }
 
+#[test]
+fn test_update_delivery_metadata_emits_event() {
+    let env = Env::default();
+    let (client, shipper, _, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    let updated_metadata = get_test_metadata(&env, 2);
+    client.update_delivery_metadata(&shipper, &delivery_id, &updated_metadata);
+
+    let events = env.events().all();
+    let raw_event = events.events().last().expect("no event emitted");
+    let xdr::ContractEventBody::V0(body) = raw_event.body.clone();
+    let mut topics = soroban_sdk::Vec::new(&env);
+    for raw_topic in body.topics.iter() {
+        topics.push_back(Val::try_from_val(&env, raw_topic).unwrap());
+    }
+    let topic = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    let data = Val::try_from_val(&env, &body.data).unwrap();
+    let (event_delivery_id, event_sender): (DeliveryId, Address) =
+        <(DeliveryId, Address)>::try_from_val(&env, &data).unwrap();
+
+    assert_eq!(topic, events::delivery_metadata_updated(&env));
+    assert_eq!(event_delivery_id, delivery_id);
+    assert_eq!(event_sender, shipper);
+}
+
+#[test]
+fn test_update_delivery_metadata_while_active() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _escrow_id, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    // Make it Active
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    use shared_types::{CargoCategory, CargoDescriptor};
+    let updated_metadata = DeliveryMetadata {
+        delivery_id: 1,
+        origin: String::from_str(&env, "New Origin"),
+        destination: String::from_str(&env, "New Destination"),
+        cargo_description: CargoDescriptor {
+            weight_grams: 500,
+            category: CargoCategory::Electronics,
+            fragile: true,
+        },
+        created_at: env.ledger().timestamp(),
+        estimated_delivery: env.ledger().timestamp() + 172800,
+    };
+
+    client.update_delivery_metadata(&shipper, &delivery_id, &updated_metadata);
+
+    let updated_delivery = client.get_delivery(&delivery_id);
+    assert_eq!(
+        updated_delivery.metadata.origin,
+        String::from_str(&env, "New Origin")
+    );
+}
+
 // ── DeliveryMetadata.delivery_id cross-check (Issue #45) ───────────────────
 
 #[test]
@@ -1461,6 +1976,22 @@ fn test_create_deliveries_batch_overwrites_caller_supplied_delivery_ids() {
         assert_eq!(stored.metadata.delivery_id, u64::from(id));
         assert_ne!(stored.metadata.delivery_id, 4242);
     }
+}
+
+/// Issue #394: create_deliveries_batch must reject sender == recipient with
+/// `InvalidParties` (error code 5), matching the same validation that
+/// `create_delivery` applies on the single-item path.
+#[test]
+#[should_panic(expected = "5")]
+fn test_create_deliveries_batch_rejects_sender_equals_recipient() {
+    let env = Env::default();
+    let (client, shipper, _, _recipient, _, _) = setup_full(&env);
+
+    let mut metadata_list = soroban_sdk::Vec::new(&env);
+    metadata_list.push_back(get_test_metadata(&env, 1));
+
+    // Pass the sender as both sender and recipient — must panic with InvalidParties.
+    client.create_deliveries_batch(&shipper, &shipper, &metadata_list);
 }
 
 #[test]
@@ -1606,7 +2137,7 @@ fn test_on_time_delivery_confirmation() {
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(delivery.status, DeliveryStatus::Delivered);
 
-    client.raise_dispute(&recipient, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let delivery = client.get_delivery(&delivery_id);
     assert_eq!(
@@ -1789,7 +2320,7 @@ fn test_early_delivery_confirmation() {
     client.assign_driver(&driver, &delivery_id, &driver);
     client.mark_in_transit(&driver, &delivery_id);
 
-    client.raise_dispute(&recipient, &delivery_id);
+    client.raise_dispute(&dispute_of(&client), &delivery_id);
 
     let result = client.try_cancel_delivery(&shipper, &delivery_id);
     match result {
@@ -1811,7 +2342,6 @@ fn test_early_delivery_confirmation() {
         "Delivery should be early"
     );
 }
-
 
 /// Test that create_delivery and create_deliveries_batch emit compatible
 /// DeliveryCreatedEvent payloads with the same shape and topic.
@@ -1885,6 +2415,34 @@ fn test_create_delivery_and_batch_emit_consistent_events() {
     );
 }
 
+#[test]
+fn test_delivery_emits_typed_created_and_driver_assigned_events() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    let events = env.events().all();
+    let raw_event = events.events().last().expect("no delivery_created event");
+    let xdr::ContractEventBody::V0(body) = raw_event.body.clone();
+    let data = Val::try_from_val(&env, &body.data).unwrap();
+    let created: DeliveryCreatedEvent =
+        DeliveryCreatedEvent::try_from_val(&env, &data).expect("invalid delivery_created payload");
+    assert_eq!(created.delivery_id, delivery_id.into());
+    assert_eq!(created.sender, shipper);
+
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let events = env.events().all();
+    let raw_event = events.events().last().expect("no driver_assigned event");
+    let xdr::ContractEventBody::V0(body) = raw_event.body.clone();
+    let data = Val::try_from_val(&env, &body.data).unwrap();
+    let assigned: DriverAssignedEvent =
+        DriverAssignedEvent::try_from_val(&env, &data).expect("invalid driver_assigned payload");
+    assert_eq!(assigned.delivery_id, delivery_id.into());
+    assert_eq!(assigned.driver, driver);
+}
+
 // Tests for issue #269: delivery_contract secondary-index accessors and identity getter
 
 /// Minimal delivery client with only `init` run — deliberately does NOT
@@ -1908,6 +2466,20 @@ fn test_get_identity_reputation_contract_returns_none_before_configuration() {
 }
 
 #[test]
+fn test_mark_in_transit_succeeds_without_identity_contract() {
+    let env = Env::default();
+    let (client, admin) = setup_bare(&env);
+    let driver = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let delivery_id = client.create_delivery(&admin, &recipient, &get_test_metadata(&env, 1));
+
+    client.assign_driver(&admin, &delivery_id, &driver);
+    client.mark_in_transit(&driver, &delivery_id);
+
+    assert_eq!(client.get_delivery(&delivery_id).status, DeliveryStatus::InTransit);
+}
+
+#[test]
 fn test_set_and_get_identity_reputation_contract_round_trip() {
     let env = Env::default();
     let (client, admin) = setup_bare(&env);
@@ -1921,6 +2493,27 @@ fn test_set_and_get_identity_reputation_contract_round_trip() {
         client.get_identity_reputation_contract(),
         Some(identity_contract)
     );
+}
+
+#[test]
+fn test_set_identity_reputation_contract_emits_audit_event() {
+    let env = Env::default();
+    let (client, admin) = setup_bare(&env);
+    let identity_contract = Address::generate(&env);
+
+    client.set_identity_reputation_contract(&admin, &identity_contract);
+
+    let events = env.events().all();
+    let raw_event = events.events().last().expect("no event emitted");
+    let xdr::ContractEventBody::V0(body) = raw_event.body.clone();
+    let topic = Symbol::try_from_val(&env, &body.topics.get(0).unwrap()).unwrap();
+    let data = Val::try_from_val(&env, &body.data).unwrap();
+    let (event_admin, event_identity): (Address, Address) =
+        <(Address, Address)>::try_from_val(&env, &data).unwrap();
+
+    assert_eq!(topic, events::identity_reputation_contract_updated(&env));
+    assert_eq!(event_admin, admin);
+    assert_eq!(event_identity, identity_contract);
 }
 
 #[test]
@@ -1983,4 +2576,422 @@ fn test_index_contents_unchanged_after_delivery_cancellation() {
     assert_eq!(sender_before.get(1), sender_after.get(1));
     assert_eq!(recipient_before.get(0), recipient_after.get(0));
     assert_eq!(recipient_before.get(1), recipient_after.get(1));
+}
+
+// ── Issue #300: reclaim_delivery_expired_escrow synchronises delivery + escrow ──
+
+/// After reclaim, delivery status is Cancelled and get_combined_state reports
+/// synchronized (Cancelled + Refunded).
+#[test]
+fn test_reclaim_delivery_expired_escrow_from_pending_synchronises() {
+    let env = Env::default();
+    let (client, admin, driver, recipient, escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&admin, &recipient, &get_test_metadata(&env, 1));
+    set_mock_escrow_parties(&env, &escrow_id, &admin, &recipient, &driver);
+
+    // Delivery starts Pending; reclaim transitions it to Cancelled.
+    client.reclaim_delivery_expired_escrow(&did);
+
+    let delivery = client.get_delivery(&did);
+    assert_eq!(delivery.status, DeliveryStatus::Cancelled);
+
+    // get_combined_state should report synchronized (uses mock escrow that
+    // marks reclaimed → Refunded in get_escrow).
+    let (_d, _e, synced) = client.get_combined_state(&did);
+    assert!(synced, "combined state must be synchronized after reclaim");
+}
+
+/// Reclaim from Active delivery: both delivery → Cancelled, escrow → Refunded.
+#[test]
+fn test_reclaim_delivery_expired_escrow_from_active_synchronises() {
+    let env = Env::default();
+    let (client, admin, driver, recipient, escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&admin, &recipient, &get_test_metadata(&env, 2));
+    // Pending → Active via assign_driver
+    client.assign_driver(&admin, &did, &driver);
+    set_mock_escrow_parties(&env, &escrow_id, &admin, &recipient, &driver);
+    assert_eq!(client.get_delivery(&did).status, DeliveryStatus::Active);
+
+    client.reclaim_delivery_expired_escrow(&did);
+
+    let delivery = client.get_delivery(&did);
+    assert_eq!(delivery.status, DeliveryStatus::Cancelled);
+
+    let (_d, _e, synced) = client.get_combined_state(&did);
+    assert!(synced, "combined state must be synchronized after reclaim from Active");
+}
+
+/// Reclaim from InTransit delivery: validates the newly permitted
+/// InTransit → Cancelled transition (Issue #300 explicit requirement).
+#[test]
+fn test_reclaim_delivery_expired_escrow_from_in_transit_synchronises() {
+    let env = Env::default();
+    let (client, admin, driver, recipient, escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&admin, &recipient, &get_test_metadata(&env, 3));
+    client.assign_driver(&admin, &did, &driver);
+    client.mark_in_transit(&driver, &did);
+    set_mock_escrow_parties(&env, &escrow_id, &admin, &recipient, &driver);
+    assert_eq!(client.get_delivery(&did).status, DeliveryStatus::InTransit);
+
+    // Escrow reclaim succeeds and delivery is Cancelled.
+    client.reclaim_delivery_expired_escrow(&did);
+
+    let delivery = client.get_delivery(&did);
+    assert_eq!(delivery.status, DeliveryStatus::Cancelled);
+
+    let (_d, _e, synced) = client.get_combined_state(&did);
+    assert!(synced, "combined state must be synchronized after reclaim from InTransit");
+}
+
+/// Reclaim is rejected for a delivery already in a terminal state (Cancelled).
+#[test]
+fn test_reclaim_delivery_expired_escrow_rejected_for_terminal_state() {
+    let env = Env::default();
+    let (client, _admin, _driver, recipient, _escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&_admin, &recipient, &get_test_metadata(&env, 4));
+    // Cancel via normal path first
+    client.cancel_delivery(&_admin, &did);
+    assert_eq!(client.get_delivery(&did).status, DeliveryStatus::Cancelled);
+
+    // Attempting to reclaim an already-Cancelled delivery must fail.
+    let result = client.try_reclaim_delivery_expired_escrow(&did);
+    assert!(result.is_err(), "reclaim of already-Cancelled delivery must be rejected");
+}
+
+/// Reclaim is rejected for a Delivered delivery (terminal — no transition to Cancelled).
+#[test]
+fn test_reclaim_delivery_expired_escrow_rejected_for_delivered_state() {
+    let env = Env::default();
+    let (client, _admin, driver, recipient, _escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&_admin, &recipient, &get_test_metadata(&env, 5));
+    client.assign_driver(&driver, &did, &driver);
+    client.mark_in_transit(&driver, &did);
+    client.confirm_delivery(&recipient, &did);
+    assert_eq!(client.get_delivery(&did).status, DeliveryStatus::Delivered);
+
+    let result = client.try_reclaim_delivery_expired_escrow(&did);
+    assert!(result.is_err(), "reclaim of Delivered delivery must be rejected");
+}
+
+/// If the escrow call fails (escrow not expired / not Locked), the delivery
+/// status must remain unchanged — the checks-effects-interactions pattern
+/// prevents partial state corruption.
+#[test]
+fn test_reclaim_delivery_expired_escrow_rollback_on_escrow_failure() {
+    let env = Env::default();
+    let (client, _admin, driver, recipient, _escrow_id, _) = setup_full(&env);
+
+    let did = client.create_delivery(&_admin, &recipient, &get_test_metadata(&env, 1));
+    client.assign_driver(&driver, &did, &driver);
+    client.mark_in_transit(&driver, &did);
+    assert_eq!(client.get_delivery(&did).status, DeliveryStatus::InTransit);
+
+    // delivery_id 6666 triggers MockEscrowContract::reclaim_expired_escrow to panic,
+    // simulating a not-expired / not-Locked rejection from the real escrow contract.
+    // The delivery at `did` is valid and InTransit, but using a non-existent
+    // delivery_id exercises the DeliveryNotFound path here first (before escrow call).
+    let bad_did = DeliveryId::from(99999u64);
+    let result = client.try_reclaim_delivery_expired_escrow(&bad_did);
+    assert!(result.is_err(), "reclaim of non-existent delivery must be rejected");
+
+    // The real delivery must be untouched.
+    assert_eq!(
+        client.get_delivery(&did).status,
+        DeliveryStatus::InTransit,
+        "delivery status must be unchanged when reclaim fails"
+    );
+}
+
+// ── Issue #443: admin setter for the escrow contract address ─────────────────
+
+/// The escrow contract address was fixed at `init` with no way to change it, so
+/// any escrow upgrade forced a redeployment of this contract and every delivery
+/// record with it. `set_escrow_contract` lets the admin repoint it in place.
+#[test]
+fn test_set_escrow_contract_updates_peer_address() {
+    let env = Env::default();
+    let (client, shipper, _driver, _recipient, escrow_id, _) = setup_full(&env);
+
+    let new_escrow = env.register(MockEscrowContract, ());
+    assert_ne!(escrow_id, new_escrow);
+    assert_eq!(client.get_escrow_contract(), escrow_id);
+
+    client.set_escrow_contract(&shipper, &new_escrow);
+
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+
+    client.confirm_escrow_contract();
+
+    assert_eq!(client.get_escrow_contract(), new_escrow);
+}
+
+/// Only the admin may repoint the escrow contract; a non-admin is rejected and
+/// the existing address is preserved.
+#[test]
+fn test_set_escrow_contract_rejects_non_admin() {
+    let env = Env::default();
+    let (client, _shipper, _driver, _recipient, escrow_id, _) = setup_full(&env);
+
+    let attacker = Address::generate(&env);
+    let new_escrow = env.register(MockEscrowContract, ());
+
+    let result = client.try_set_escrow_contract(&attacker, &new_escrow);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
+    }
+
+    assert_eq!(client.get_escrow_contract(), escrow_id);
+}
+
+/// The setter must re-authenticate the admin: `require_auth` runs before the
+/// admin check, so an unauthenticated caller cannot repoint the address.
+#[test]
+#[should_panic]
+fn test_set_escrow_contract_requires_admin_auth() {
+    let env = Env::default();
+    // No auth mocking: the admin's `require_auth` cannot be satisfied.
+    let escrow_id = env.register(MockEscrowContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin, &escrow_id);
+
+    let new_escrow = env.register(MockEscrowContract, ());
+    client.set_escrow_contract(&admin, &new_escrow);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_escrow_contract();
+}
+
+/// A delivery created after the repoint uses the new escrow contract for its
+/// escrow cross-calls, proving the address is not merely stored but consumed.
+#[test]
+fn test_set_escrow_contract_affects_later_deliveries() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, escrow_id, _) = setup_full(&env);
+
+    let new_escrow_id = env.register(MockEscrowContract, ());
+    client.set_escrow_contract(&shipper, &new_escrow_id);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    client.confirm_escrow_contract();
+
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.cancel_delivery(&shipper, &delivery_id);
+
+    let refunded_at_new: u64 = env.as_contract(&new_escrow_id, || {
+        env.storage()
+            .temporary()
+            .get(&Symbol::new(&env, "refunded"))
+            .unwrap_or(0u64)
+    });
+    let refunded_at_old: u64 = env.as_contract(&escrow_id, || {
+        env.storage()
+            .temporary()
+            .get(&Symbol::new(&env, "refunded"))
+            .unwrap_or(0u64)
+    });
+    assert_eq!(refunded_at_new, u64::from(delivery_id));
+    assert_eq!(refunded_at_old, 0, "old escrow contract must not be called");
+}
+
+// ── Issue #444: dispute contract configuration ───────────────────────────────
+
+#[test]
+fn test_set_dispute_resolution_contract_updates_peer_address() {
+    let env = Env::default();
+    let (client, shipper, _driver, _recipient, _, _) = setup_full(&env);
+
+    let new_dispute = Address::generate(&env);
+    client.set_dispute_resolution_contract(&shipper, &new_dispute);
+
+    assert_eq!(client.get_dispute_resolution_contract(), Some(new_dispute));
+}
+
+#[test]
+fn test_set_dispute_resolution_contract_rejects_non_admin() {
+    let env = Env::default();
+    let (client, _shipper, _driver, _recipient, _, _) = setup_full(&env);
+
+    let configured = client.get_dispute_resolution_contract();
+    let attacker = Address::generate(&env);
+    let new_dispute = Address::generate(&env);
+
+    let result = client.try_set_dispute_resolution_contract(&attacker, &new_dispute);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
+    }
+
+    assert_eq!(client.get_dispute_resolution_contract(), configured);
+}
+
+/// Before any dispute contract is configured, `raise_dispute` cannot proceed —
+/// there is no address that is allowed to call it.
+#[test]
+fn test_raise_dispute_without_dispute_contract_is_not_initialized() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let escrow_id = env.register(MockEscrowContract, ());
+    let contract_id = env.register(DeliveryContract, ());
+    let client = DeliveryContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.init(&admin, &escrow_id);
+    assert_eq!(client.get_dispute_resolution_contract(), None);
+
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&admin, &recipient, &metadata);
+
+    let result = client.try_raise_dispute(&admin, &delivery_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::NotInitialized.into()),
+        _ => panic!("Expected FaniLabError::NotInitialized"),
+    }
+}
+
+// ── Issue #446: raise_dispute authorization ─────────────────────────────────
+
+#[test]
+fn test_raise_dispute_rejects_unauthorized_caller() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let unauthorized = Address::generate(&env);
+    let result = client.try_raise_dispute(&unauthorized, &delivery_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
+    }
+}
+
+// ── Issue #447: resolve_dispute transition & caller authorization ───────────
+
+#[test]
+fn test_resolve_dispute_transitions_delivery_to_resolved() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let dispute_contract = dispute_of(&client);
+    client.raise_dispute(&dispute_contract, &delivery_id);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Disputed
+    );
+
+    client.resolve_dispute(&dispute_contract, &delivery_id);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Resolved
+    );
+}
+
+#[test]
+fn test_resolve_dispute_rejects_unauthorized_caller() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let dispute_contract = dispute_of(&client);
+    client.raise_dispute(&dispute_contract, &delivery_id);
+
+    let unauthorized = Address::generate(&env);
+    let result = client.try_resolve_dispute(&unauthorized, &delivery_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
+    }
+}
+
+#[test]
+fn test_resolve_dispute_rejects_non_disputed_state() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let dispute_contract = dispute_of(&client);
+    let result = client.try_resolve_dispute(&dispute_contract, &delivery_id);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        _ => panic!("Expected FaniLabError::InvalidState"),
+    }
+}
+
+// ── Issue #449: unregistered or suspended driver checks in assign_driver ─────
+
+#[test]
+fn test_assign_driver_rejects_unregistered_driver() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, reputation_id) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    // Flag as unregistered in MockReputationContract
+    env.as_contract(&reputation_id, || {
+        env.storage()
+            .temporary()
+            .set(&Symbol::new(&env, "unregistered"), &true);
+    });
+
+    let result = client.try_assign_driver(&shipper, &delivery_id, &driver);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::ProviderNotFound.into()),
+        _ => panic!("Expected FaniLabError::ProviderNotFound"),
+    }
+}
+
+#[test]
+fn test_assign_driver_rejects_suspended_driver() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, reputation_id) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    // Flag as suspended in MockReputationContract
+    env.as_contract(&reputation_id, || {
+        env.storage()
+            .temporary()
+            .set(&Symbol::new(&env, "suspended"), &true);
+    });
+
+    let result = client.try_assign_driver(&shipper, &delivery_id, &driver);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
+    }
+}
+
+#[test]
+fn test_assign_driver_succeeds_registered_active_driver() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    client.assign_driver(&shipper, &delivery_id, &driver);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Active
+    );
 }

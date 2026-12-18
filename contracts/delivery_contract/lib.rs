@@ -4,6 +4,7 @@ use shared_types::FaniLabError;
 use shared_types::{
     delivery_key, events, is_admin, ttl, DeliveryConfirmedEvent, DeliveryCreatedEvent,
     DeliveryDisputedEvent, DeliveryMetadata, DriverAssignedEvent, DriverProfile, StorageKey,
+    PendingPeerContractChange,
 };
 pub use shared_types::{DeliveryId, DeliveryRecord, DeliveryStatus};
 use soroban_sdk::{
@@ -66,6 +67,17 @@ pub enum DataKey {
     DeliveryIndex(Address, u32, u32),
     DeliveryIndexLen(Address, u32),
     IdentityReputationContract,
+    /// Address of the `dispute_resolution_contract` that is the *only*
+    /// contract permitted to drive this contract into `DeliveryStatus::Disputed`.
+    /// Added in Issue #444 so `raise_dispute` can be gated on the real caller
+    /// instead of trusting a self-declared `caller` argument.
+    DisputeResolutionContract,
+    PendingEscrowContract,
+    /// When `true`, `assign_driver` requires the driver to have
+    /// `kyc_verified = true` in the identity contract before assignment is
+    /// permitted.  Defaults to `false` so existing deployments and test
+    /// fixtures continue to work unchanged (Issue #314).
+    RequireKyc,
 }
 
 const INDEX_PAGE: u32 = 64;
@@ -100,7 +112,6 @@ fn index_page(env: &Env, owner: Address, kind: u32, offset: u32, limit: u32) -> 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum DeliveryError {
-    InvalidState = 1,
     InvalidMetadata = 2,
     /// A batch operation (e.g. create_deliveries_batch) exceeded MAX_BATCH_SIZE.
     BatchTooLarge = 3,
@@ -114,11 +125,12 @@ pub enum DeliveryError {
     /// `Locked` state, at a point where funded escrow is a precondition
     /// (currently: the `Active -> InTransit` transition). See Issue #298.
     EscrowNotLocked = 6,
+    InvalidIndexKind = 7,
 }
 
 mod constants {
+    pub const MIN_LOCATION_LEN: u32 = 2;
     pub const MAX_LOCATION_LEN: u32 = 256;
-    pub const MAX_WEIGHT_GRAMS: u32 = 1_000_000;
 }
 
 /// Validate whether a status transition is permitted by the delivery state machine.
@@ -126,11 +138,15 @@ mod constants {
 /// Allowed transitions:
 ///   Pending   → Active, Cancelled
 ///   Active    → InTransit, Disputed, Cancelled
-///   InTransit → Delivered, Disputed
+///   InTransit → Delivered, Disputed, Cancelled  (Issue #300: Cancelled added so
+///               reclaim_delivery_expired_escrow can synchronise an in-transit
+///               delivery whose escrow expired)
 ///   Delivered → Disputed
 ///   Disputed  → Delivered (only via dispute resolution)
+///   Disputed  → Resolved (only via dispute resolution, Issue #447)
 ///   Cancelled → (terminal, no transitions)
 ///   Delivered → (terminal, no further transitions)
+///   Resolved  → (terminal, no further transitions)
 pub fn validate_transition(from: DeliveryStatus, to: DeliveryStatus) -> Result<(), FaniLabError> {
     let valid = matches!(
         (from, to),
@@ -141,8 +157,10 @@ pub fn validate_transition(from: DeliveryStatus, to: DeliveryStatus) -> Result<(
             | (DeliveryStatus::Active, DeliveryStatus::Cancelled)
             | (DeliveryStatus::InTransit, DeliveryStatus::Delivered)
             | (DeliveryStatus::InTransit, DeliveryStatus::Disputed)
+            | (DeliveryStatus::InTransit, DeliveryStatus::Cancelled)
             | (DeliveryStatus::Delivered, DeliveryStatus::Disputed)
             | (DeliveryStatus::Disputed, DeliveryStatus::Delivered)
+            | (DeliveryStatus::Disputed, DeliveryStatus::Resolved)
     );
     if valid {
         Ok(())
@@ -155,15 +173,20 @@ fn validate_delivery_metadata(
     _env: &Env,
     metadata: &DeliveryMetadata,
 ) -> Result<(), DeliveryError> {
-    if metadata.origin.is_empty() || metadata.origin.len() > constants::MAX_LOCATION_LEN {
-        return Err(DeliveryError::InvalidMetadata);
-    }
-    if metadata.destination.is_empty() || metadata.destination.len() > constants::MAX_LOCATION_LEN {
-        return Err(DeliveryError::InvalidMetadata);
-    }
-    if metadata.cargo_description.weight_grams == 0
-        || metadata.cargo_description.weight_grams > constants::MAX_WEIGHT_GRAMS
+    if metadata.origin.len() < constants::MIN_LOCATION_LEN
+        || metadata.origin.len() > constants::MAX_LOCATION_LEN
     {
+        return Err(DeliveryError::InvalidMetadata);
+    }
+    if metadata.destination.len() < constants::MIN_LOCATION_LEN
+        || metadata.destination.len() > constants::MAX_LOCATION_LEN
+    {
+        return Err(DeliveryError::InvalidMetadata);
+    }
+    if metadata.origin == metadata.destination {
+        return Err(DeliveryError::InvalidMetadata);
+    }
+    if !metadata.cargo_description.has_valid_weight() {
         return Err(DeliveryError::InvalidMetadata);
     }
     Ok(())
@@ -199,6 +222,7 @@ impl DeliveryContract {
         );
     }
 
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 28 but remains functional
     pub fn set_identity_reputation_contract(env: Env, admin: Address, identity_contract: Address) {
         admin.require_auth();
         let stored_admin: Address = env
@@ -212,12 +236,174 @@ impl DeliveryContract {
         env.storage()
             .instance()
             .set(&DataKey::IdentityReputationContract, &identity_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (events::identity_reputation_contract_updated(&env),),
+            (admin, identity_contract),
+        );
+    }
+
+    /// Configure the `dispute_resolution_contract` that is the only caller
+    /// permitted to drive a delivery into `DeliveryStatus::Disputed` (Issue #444).
+    ///
+    /// `raise_dispute` used to accept the sender, recipient, or driver as long
+    /// as they passed `caller.require_auth()`, which let any of them pause the
+    /// escrow directly and skip the dispute state machine entirely — leaving the
+    /// funds locked with no `DisputeCase` an admin could ever resolve. The
+    /// dispute contract now passes its own address as `caller`, and this
+    /// function pins that address so the gate cannot be spoofed.
+    ///
+    /// **Authorization:** Admin only.
+    pub fn set_dispute_resolution_contract(env: Env, admin: Address, dispute_contract: Address) {
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::DisputeResolutionContract, &dispute_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+
+        // Emit audit event so off-chain indexers can track mediator rotations
+        // (Issue #541).
+        let timestamp = env.ledger().timestamp();
+        env.events()
+            .publish((events::dispute_contract_updated(&env),), (admin, dispute_contract, timestamp));
+    }
+
+    pub fn get_dispute_resolution_contract(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::DisputeResolutionContract)
+    }
+
+    /// Propose an escrow contract address for this delivery contract's
+    /// escrow-backed operations. Changes require a three-day review period
+    /// followed by separate confirmation.
+    ///
+    /// Update the escrow contract this delivery contract cross-calls for every
+    /// escrow-backed operation (funding, refunds, releases, disputes).
+    ///
+    /// `init` stores the escrow address once and, without this setter, any
+    /// upgrade of `escrow_contract` would force a redeployment of this
+    /// contract too — dragging every delivery record with it (Issue #443).
+    ///
+    /// **Authorization:** Admin only.
+    pub fn set_escrow_contract(env: Env, admin: Address, escrow_contract: Address) {
+        admin.require_auth();
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingEscrowContract,
+            &PendingPeerContractChange {
+                address: escrow_contract.clone(),
+                proposed_by: admin.clone(),
+                activates_at,
+            },
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (Symbol::new(&env, "escrow_contract_change_proposed"),),
+            (admin, escrow_contract, activates_at),
+        );
+    }
+
+    #[allow(deprecated)]
+    pub fn confirm_escrow_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
+            .unwrap_or_else(|| panic_with_error!(&env, DeliveryError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, DeliveryError::ContractChangeTimelockNotElapsed);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingEscrowContract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        // Emit audit event so off-chain monitors can detect escrow rotations
+        // (Issue #540).
+        env.events()
+            .publish((events::delivery_contract_updated(&env),), (pending.proposed_by, pending.address));
+    }
+
+    pub fn get_pending_escrow_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
     }
 
     pub fn get_identity_reputation_contract(env: Env) -> Option<Address> {
         env.storage()
             .instance()
             .get(&DataKey::IdentityReputationContract)
+    }
+
+    /// Enable or disable the KYC gate on `assign_driver` (Issue #314).
+    ///
+    /// When `required` is `true`, every subsequent call to `assign_driver`
+    /// will cross-call `identity_reputation_contract::get_driver_profile` and
+    /// reject drivers whose `kyc_verified` field is `false` or who have no
+    /// profile at all.
+    ///
+    /// When `required` is `false` (the default) KYC is not checked and
+    /// existing flows are unaffected.  The default allows existing test
+    /// fixtures and testnet deployments to keep working without changes.
+    ///
+    /// The gate is silently skipped when no identity contract is configured,
+    /// matching the optional-integration pattern used by reputation calls,
+    /// so deployments that have not wired up the identity contract continue
+    /// to work even when this flag is `true`.
+    ///
+    /// **Authorization:** Admin only.
+    #[allow(deprecated)] // events().publish() deprecated in SDK 27; see SOROBAN_SDK_27_MIGRATION.md
+    pub fn set_require_kyc(env: Env, admin: Address, required: bool) {
+        admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+        if admin != stored_admin {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::RequireKyc, &required);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (Symbol::new(&env, "require_kyc_updated"),),
+            (admin, required),
+        );
+    }
+
+    /// Returns the current KYC-enforcement setting.  `true` means
+    /// `assign_driver` rejects unverified drivers; `false` (default) means
+    /// the gate is disabled (Issue #314).
+    pub fn get_require_kyc(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::RequireKyc)
+            .unwrap_or(false)
     }
 
     /// Returns the escrow_contract address this delivery_contract was
@@ -250,6 +436,14 @@ impl DeliveryContract {
         if let Some(identity_contract) = Self::get_identity_reputation_contract(env.clone()) {
             ensure_user_profile(&env, &identity_contract, &sender);
         }
+
+        // Extend instance TTL on every delivery creation so the protocol's
+        // core configuration pointers (Admin, EscrowContract,
+        // IdentityReputationContract) cannot be archived while the contract is
+        // actively used (Issue #393).
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
 
         let mut counter: u64 = env
             .storage()
@@ -333,6 +527,10 @@ impl DeliveryContract {
     ) -> soroban_sdk::Vec<DeliveryId> {
         sender.require_auth();
         require_escrow_not_paused(&env);
+
+        if sender == recipient {
+            panic_with_error!(&env, DeliveryError::InvalidParties);
+        }
 
         if metadata_list.len() > MAX_BATCH_SIZE {
             panic_with_error!(&env, DeliveryError::BatchTooLarge);
@@ -434,7 +632,7 @@ impl DeliveryContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
 
-        if delivery.status != DeliveryStatus::Pending {
+        if delivery.status != DeliveryStatus::Pending && delivery.status != DeliveryStatus::Active {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
@@ -455,7 +653,7 @@ impl DeliveryContract {
         );
 
         env.events().publish(
-            (Symbol::new(&env, "delivery_metadata_updated"),),
+            (events::delivery_metadata_updated(&env),),
             (delivery_id, sender),
         );
     }
@@ -486,15 +684,35 @@ impl DeliveryContract {
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
 
         use soroban_sdk::IntoVal;
-        let _: () = env.invoke_contract(
+
+        // Check whether an escrow deposit exists for this delivery before
+        // attempting the refund cross-contract call (Issue #538). If no
+        // escrow was attached, skip the refund and transition directly to
+        // Cancelled with refund_amount = 0.
+        let mut refund_amount: i128 = 0;
+        let has_escrow: bool = env.invoke_contract(
             &escrow_address,
-            &soroban_sdk::Symbol::new(&env, "refund_escrow"),
-            soroban_sdk::vec![
-                &env,
-                sender.into_val(&env),
-                u64::from(delivery_id).into_val(&env),
-            ],
+            &soroban_sdk::Symbol::new(&env, "has_escrow"),
+            soroban_sdk::vec![&env, u64::from(delivery_id).into_val(&env)],
         );
+        if has_escrow {
+            let escrow: shared_types::EscrowRecord = env.invoke_contract(
+                &escrow_address,
+                &soroban_sdk::Symbol::new(&env, "get_escrow"),
+                soroban_sdk::vec![&env, u64::from(delivery_id).into_val(&env)],
+            );
+            refund_amount = escrow.amount;
+
+            let _: () = env.invoke_contract(
+                &escrow_address,
+                &soroban_sdk::Symbol::new(&env, "refund_escrow"),
+                soroban_sdk::vec![
+                    &env,
+                    sender.into_val(&env),
+                    u64::from(delivery_id).into_val(&env),
+                ],
+            );
+        }
 
         delivery.status = DeliveryStatus::Cancelled;
         env.storage().persistent().set(&key, &delivery);
@@ -505,7 +723,7 @@ impl DeliveryContract {
         );
 
         env.events()
-            .publish((events::delivery_cancelled(&env),), (delivery_id, sender));
+            .publish((events::delivery_cancelled(&env),), (delivery_id, sender, refund_amount));
     }
 
     /// Assign a driver and move the delivery `Pending -> Active`.
@@ -523,11 +741,6 @@ impl DeliveryContract {
         require_escrow_not_paused(&env);
 
         let is_caller_admin = is_admin(&env, &caller);
-        let is_self_assignment = caller == driver;
-
-        if !is_caller_admin && !is_self_assignment {
-            panic_with_error!(&env, FaniLabError::Unauthorized);
-        }
 
         let key = delivery_key(delivery_id);
         let mut delivery: DeliveryRecord = env
@@ -536,8 +749,48 @@ impl DeliveryContract {
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound));
 
+        // Only admin or the delivery sender can assign a driver
+        let is_sender = caller == delivery.sender;
+        if !is_caller_admin && !is_sender {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+
         if driver == delivery.sender || driver == delivery.recipient {
             panic_with_error!(&env, DeliveryError::InvalidDriver);
+        }
+
+        // Issue #449: fetch the driver's profile from identity_reputation_contract
+        // before assignment succeeds. An unregistered driver would later cause
+        // confirm_delivery to panic inside increase_reputation (ProviderNotFound),
+        // permanently locking the delivery in InTransit and bricking the escrow.
+        if let Some(identity_contract) = Self::get_identity_reputation_contract(env.clone()) {
+            let has_profile: bool = env.invoke_contract(
+                &identity_contract,
+                &Symbol::new(&env, "has_driver_profile"),
+                soroban_sdk::vec![&env, driver.clone().into_val(&env)],
+            );
+            if !has_profile {
+                panic_with_error!(&env, FaniLabError::ProviderNotFound);
+            }
+
+            let profile: DriverProfile = env.invoke_contract(
+                &identity_contract,
+                &Symbol::new(&env, "get_driver_profile"),
+                soroban_sdk::vec![&env, driver.clone().into_val(&env)],
+            );
+            if profile.status == shared_types::DriverStatus::Suspended {
+                panic_with_error!(&env, FaniLabError::Unauthorized);
+            }
+
+            // Issue #314: when `require_kyc` is enabled, verify that `kyc_verified == true`.
+            let require_kyc: bool = env
+                .storage()
+                .instance()
+                .get(&DataKey::RequireKyc)
+                .unwrap_or(false);
+            if require_kyc && !profile.kyc_verified {
+                panic_with_error!(&env, FaniLabError::Unauthorized);
+            }
         }
 
         validate_transition(delivery.status, DeliveryStatus::Active)
@@ -545,6 +798,8 @@ impl DeliveryContract {
 
         delivery.driver = Some(driver.clone());
         delivery.status = DeliveryStatus::Active;
+        
+        index_push(&env, &driver, 2, delivery_id);
 
         env.storage().persistent().set(&key, &delivery);
         env.storage().persistent().extend_ttl(
@@ -552,6 +807,13 @@ impl DeliveryContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+
+        // Extend instance TTL on every driver assignment so the protocol's
+        // core configuration pointers cannot be archived while the contract
+        // is actively used (Issue #393).
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
 
         env.events().publish(
             (events::driver_assigned(&env),),
@@ -592,6 +854,17 @@ impl DeliveryContract {
         match &delivery.driver {
             Some(assigned) if *assigned == driver => {}
             _ => panic_with_error!(&env, FaniLabError::Unauthorized),
+        }
+
+        if let Some(identity_contract) = Self::get_identity_reputation_contract(env.clone()) {
+            let is_suspended: bool = env.invoke_contract(
+                &identity_contract,
+                &Symbol::new(&env, "is_driver_suspended"),
+                soroban_sdk::vec![&env, driver.into_val(&env)],
+            );
+            if is_suspended {
+                panic_with_error!(&env, FaniLabError::Unauthorized);
+            }
         }
 
         validate_transition(delivery.status, DeliveryStatus::InTransit)
@@ -667,7 +940,13 @@ impl DeliveryContract {
             &soroban_sdk::Symbol::new(&env, "mark_holdback_escrow"),
             soroban_sdk::vec![
                 &env,
-                recipient.into_val(&env),
+                // Issue #466: pass this contract's own address, not the
+                // recipient's. The escrow now restricts this transition to the
+                // configured `delivery_contract` (or an admin) so a recipient
+                // cannot strand the delivery record by calling the escrow
+                // directly. Passing the recipient here would fail the escrow's
+                // own authorization check on every confirmation.
+                env.current_contract_address().into_val(&env),
                 u64::from(delivery_id).into_val(&env),
             ],
         );
@@ -710,12 +989,30 @@ impl DeliveryContract {
         );
     }
 
-    /// Allow sender or recipient to escalate a delivery to Disputed and pause
-    /// the escrow via a cross-contract call. The escrow call executes first so
-    /// that delivery state is never mutated when the escrow call fails.
+    /// Drives a delivery into `DeliveryStatus::Disputed` and pauses the escrow
+    /// via a cross-contract call. The escrow call executes first so that
+    /// delivery state is never mutated when the escrow call fails.
+    ///
+    /// **Authorization:** the configured `dispute_resolution_contract` only
+    /// (Issue #444). Previously the sender, recipient, or driver could call
+    /// this directly, which paused the escrow without ever creating a
+    /// `DisputeCase` — the funds were then permanently frozen because every
+    /// admin resolution entry point requires a dispute case to exist.
+    /// Authentication of the human party is the dispute contract's job; this
+    /// contract only trusts the pinned dispute contract address.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn raise_dispute(env: Env, caller: Address, delivery_id: DeliveryId) {
         caller.require_auth();
+        require_escrow_not_paused(&env);
+
+        let dispute_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeResolutionContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+        if caller != dispute_contract {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
 
         let key = delivery_key(delivery_id);
         let mut delivery: DeliveryRecord = env
@@ -723,13 +1020,6 @@ impl DeliveryContract {
             .persistent()
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound));
-
-        let is_sender = caller == delivery.sender;
-        let is_recipient = caller == delivery.recipient;
-        let is_driver = delivery.driver.as_ref().map(|d| *d == caller).unwrap_or(false);
-        if !is_sender && !is_recipient && !is_driver {
-            panic_with_error!(&env, FaniLabError::Unauthorized);
-        }
 
         validate_transition(delivery.status, DeliveryStatus::Disputed)
             .unwrap_or_else(|_| panic_with_error!(&env, FaniLabError::InvalidState));
@@ -773,6 +1063,106 @@ impl DeliveryContract {
         );
     }
 
+    /// Synchronize an administrator-initiated escrow freeze with this delivery.
+    ///
+    /// Only the configured escrow contract may call this endpoint; it invokes
+    /// the method after authenticating the admin and freezing the escrow.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn sync_dispute_from_escrow(
+        env: Env,
+        caller: Address,
+        reporter: Address,
+        delivery_id: DeliveryId,
+    ) {
+        caller.require_auth();
+        let escrow_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+        if caller != escrow_contract {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+
+        let key = delivery_key(delivery_id);
+        let mut delivery: DeliveryRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound));
+
+        match delivery.status {
+            DeliveryStatus::Pending
+            | DeliveryStatus::Active
+            | DeliveryStatus::InTransit
+            | DeliveryStatus::Delivered => {}
+            DeliveryStatus::Disputed => return,
+            _ => panic_with_error!(&env, FaniLabError::InvalidState),
+        }
+
+        let timestamp = env.ledger().timestamp();
+        delivery.status = DeliveryStatus::Disputed;
+        env.storage().persistent().set(&key, &delivery);
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (events::delivery_disputed(&env),),
+            DeliveryDisputedEvent {
+                delivery_id: delivery_id.value(),
+                reporter,
+                timestamp,
+            },
+        );
+    }
+
+    /// Transitions a delivery from `DeliveryStatus::Disputed` to `DeliveryStatus::Resolved`.
+    ///
+    /// **Authorization:** the configured `dispute_resolution_contract` only (Issue #447).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn resolve_dispute(env: Env, caller: Address, delivery_id: DeliveryId) {
+        caller.require_auth();
+        require_escrow_not_paused(&env);
+
+        let dispute_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeResolutionContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+        if caller != dispute_contract {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+
+        let key = delivery_key(delivery_id);
+        let mut delivery: DeliveryRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound));
+
+        validate_transition(delivery.status, DeliveryStatus::Resolved)
+            .unwrap_or_else(|_| panic_with_error!(&env, FaniLabError::InvalidState));
+
+        delivery.status = DeliveryStatus::Resolved;
+
+        env.storage().persistent().set(&key, &delivery);
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
+        env.events().publish(
+            (events::dispute_resolved(&env),),
+            shared_types::DisputeResolvedEvent {
+                delivery_id: delivery_id.value(),
+                resolver: caller,
+            },
+        );
+    }
+
     pub fn get_driver_profile(env: Env, driver: Address) -> DriverProfile {
         let identity_contract: Address = env
             .storage()
@@ -795,11 +1185,18 @@ impl DeliveryContract {
     }
 
     /// Returns combined delivery and escrow state, and flags known-invalid combinations.
-    /// Validates that delivery and escrow states are synchronized according to protocol invariants.
+    ///
+    /// The escrow component is `None` when the escrow has not been created yet
+    /// (i.e. the delivery is in `Pending` state and the sender has not funded it).
+    /// Callers must handle the `None` case — it is a normal condition for freshly
+    /// created deliveries, not an error (Issue #395).
+    ///
+    /// `is_synchronized` is `false` whenever the escrow is absent, since an
+    /// unfunded delivery is not yet in a fully synchronized protocol state.
     pub fn get_combined_state(
         env: Env,
         delivery_id: DeliveryId,
-    ) -> (DeliveryRecord, shared_types::EscrowRecord, bool) {
+    ) -> (DeliveryRecord, Option<shared_types::EscrowRecord>, bool) {
         let delivery = Self::get_delivery(env.clone(), delivery_id);
 
         let escrow_address: Address = env
@@ -808,7 +1205,22 @@ impl DeliveryContract {
             .get(&DataKey::EscrowContract)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
 
+        // Check whether the escrow record exists before fetching it. A delivery
+        // in Pending state may not have a corresponding escrow yet — that is a
+        // valid protocol state, not a bug, so we must not panic here (Issue #395).
         use soroban_sdk::IntoVal;
+        let escrow_exists: bool = env.invoke_contract(
+            &escrow_address,
+            &Symbol::new(&env, "has_escrow"),
+            soroban_sdk::vec![&env, u64::from(delivery_id).into_val(&env)],
+        );
+
+        if !escrow_exists {
+            // No escrow yet — return None; the delivery and escrow states are
+            // not synchronized by definition.
+            return (delivery, None, false);
+        }
+
         let escrow: shared_types::EscrowRecord = env.invoke_contract(
             &escrow_address,
             &Symbol::new(&env, "get_escrow"),
@@ -816,12 +1228,21 @@ impl DeliveryContract {
         );
 
         let is_synchronized = Self::validate_state_sync(&delivery, &escrow);
-        (delivery, escrow, is_synchronized)
+        (delivery, Some(escrow), is_synchronized)
     }
 
     /// Validates that delivery and escrow states match expected protocol invariants.
     /// Returns true if states are synchronized, false if a mismatch is detected.
     fn validate_state_sync(delivery: &DeliveryRecord, escrow: &shared_types::EscrowRecord) -> bool {
+        if delivery.sender != escrow.sender || delivery.recipient != escrow.recipient {
+            return false;
+        }
+        if let Some(driver) = &delivery.driver {
+            if driver != &escrow.driver {
+                return false;
+            }
+        }
+
         match (&delivery.status, &escrow.status) {
             // Pending/Active: escrow should be Locked
             (DeliveryStatus::Pending, shared_types::EscrowStatus::Locked) => true,
@@ -837,6 +1258,11 @@ impl DeliveryContract {
 
             // Disputed: escrow must be Paused
             (DeliveryStatus::Disputed, shared_types::EscrowStatus::Paused) => true,
+
+            // Resolved: dispute outcome applied to escrow (refund, payout, or split) (Issue #447)
+            (DeliveryStatus::Resolved, shared_types::EscrowStatus::Refunded) => true,
+            (DeliveryStatus::Resolved, shared_types::EscrowStatus::Released) => true,
+            (DeliveryStatus::Resolved, shared_types::EscrowStatus::Split) => true,
 
             // Cancelled: escrow should be Refunded
             (DeliveryStatus::Cancelled, shared_types::EscrowStatus::Refunded) => true,
@@ -859,9 +1285,93 @@ impl DeliveryContract {
         index_page(&env, recipient, 1, 0, 100)
     }
 
+    /// Get all delivery IDs assigned to a specific driver.
+    pub fn get_deliveries_by_driver(
+        env: Env,
+        driver: Address,
+    ) -> soroban_sdk::Vec<DeliveryId> {
+        index_page(&env, driver, 2, 0, 100)
+    }
+
     #[rustfmt::skip]
     pub fn get_deliveries_page(env: Env, owner: Address, kind: u32, offset: u32, limit: u32) -> soroban_sdk::Vec<DeliveryId> {
+        if kind > 2 {
+            panic_with_error!(&env, DeliveryError::InvalidIndexKind);
+        }
         index_page(&env, owner, kind, offset, limit)
+    }
+
+    /// Permissionless entry point that reclaims an expired escrow **and**
+    /// simultaneously transitions the delivery to `Cancelled`, keeping
+    /// both records synchronized (Issue #300).
+    ///
+    /// Design rationale (delivery-side driver):
+    /// Every existing cross-contract call in this protocol runs
+    /// delivery → escrow.  Introducing an escrow → delivery edge would add a
+    /// new dependency direction and complicate reasoning about call ordering.
+    /// By placing the combined logic here we preserve the existing direction:
+    /// this function calls `reclaim_expired_escrow` on the escrow contract and
+    /// then updates the delivery record itself.
+    ///
+    /// The escrow call runs first (checks-effects-interactions pattern): if it
+    /// fails (not expired, not Locked, etc.) the delivery status is never
+    /// mutated.
+    ///
+    /// Preconditions (enforced by the escrow contract):
+    ///   - The escrow must be in `Locked` state.
+    ///   - `expires_at` must have elapsed.
+    ///
+    /// Preconditions (enforced here):
+    ///   - The delivery must exist.
+    ///   - The delivery must be in a state from which `Cancelled` is a legal
+    ///     transition: `Pending`, `Active`, or `InTransit`.
+    ///
+    /// Post-condition: `get_combined_state` reports synchronized
+    /// (`Cancelled` + `Refunded`).
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn reclaim_delivery_expired_escrow(env: Env, delivery_id: DeliveryId) {
+        // ── 1. Load delivery ────────────────────────────────────────────────
+        let key = delivery_key(delivery_id);
+        let mut delivery: DeliveryRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound));
+
+        // ── 2. Validate delivery-side transition (before touching escrow) ──
+        validate_transition(delivery.status, DeliveryStatus::Cancelled)
+            .unwrap_or_else(|_| panic_with_error!(&env, FaniLabError::InvalidState));
+
+        // ── 3. Call escrow contract (interaction before local state write) ─
+        //    `reclaim_expired_escrow` panics when the escrow is not Locked,
+        //    not expired, or the contract is paused — all of which propagate
+        //    as a revert so the delivery status below is never mutated.
+        let escrow_address: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+
+        let _: () = env.invoke_contract(
+            &escrow_address,
+            &soroban_sdk::Symbol::new(&env, "reclaim_expired_escrow"),
+            soroban_sdk::vec![&env, u64::from(delivery_id).into_val(&env)],
+        );
+
+        // ── 4. Commit local delivery state change ──────────────────────────
+        delivery.status = DeliveryStatus::Cancelled;
+        env.storage().persistent().set(&key, &delivery);
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
+        // ── 5. Emit event ──────────────────────────────────────────────────
+        env.events().publish(
+            (events::delivery_cancelled(&env),),
+            (delivery_id, delivery.sender),
+        );
     }
 }
 

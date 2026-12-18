@@ -235,10 +235,15 @@ fanilab-smartcontract/
 ## ⚙️ Installation Instructions
 
 1. **Install Rust and standard utilities:**
+
+   The workspace declares a minimum supported Rust version (MSRV) via `rust-version` in `Cargo.toml`. Use a toolchain at or above that version (see `rust-toolchain.toml` / `Cargo.toml` for the exact value); CI enforces it with a dedicated MSRV check job.
+
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    rustup target add wasm32v1-none
    ```
+
+   > **Note:** `wasm32v1-none` is required not only for building but also for the local lint command (`make lint`), which runs the same host and WASM clippy passes as CI. Install it before running lint locally.
 
 2. **Install Stellar CLI:**
    ```bash
@@ -330,10 +335,18 @@ NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
 
 This project uses GitHub Actions for CI/CD. The pipeline `.github/workflows/ci.yml` is configured to automatically:
 - Run Rust formatting checks (`cargo fmt`).
-- Run Rust linting (`cargo clippy`).
+- Run Rust linting (`cargo clippy`) for both the host and `wasm32v1-none` targets, matching the local `make lint` command.
+- Check the minimum supported Rust version (MSRV) declared in `Cargo.toml`.
+- Validate the Cargo publication policy (internal-only crates are marked `publish = false`).
 - Compile the Soroban contracts.
 - Verify the WASM build.
 - Execute all unit and integration tests.
+
+### Build policies
+
+- **Minimum supported Rust version (MSRV):** Declared consistently in the workspace and crate manifests and enforced by a CI job. Raising the MSRV requires review and a documented rationale in the pull request.
+- **Publication policy:** The contract crates and `shared_types` are **internal-only** and are not published to a registry (`publish = false`). Releases publish binaries via `.github/workflows/release.yml`, not crates.
+- **Advisory auditing:** `cargo-audit` is owned by `.github/workflows/security-audit.yml`, which runs on its schedule and on pull requests. `ci.yml` does not duplicate the audit.
 
 ## 📊 Project Status
 
@@ -387,3 +400,32 @@ This project is licensed under the MIT License - see the `LICENSE` file for deta
 ---
 
 Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
+
+## Handsoff notes
+
+<!-- handsoff-issue-432 -->
+- #432: `escrow_contract` persistent storage mutation of `DataKey::TotalLocked` misses `extend_ttl`, causing silent tracking expiration
+
+<!-- handsoff-issue-433 -->
+- #433: `escrow_contract` persistent storage mutations of `DataKey::EscrowIndex` and `DataKey::EscrowIndexLen` miss `extend_ttl`, causing silent query history truncation
+
+<!-- handsoff-issue-434 -->
+- #434: `delivery_contract` persistent storage mutations of `DataKey::DeliveryIndex` and `DataKey::DeliveryIndexLen` miss `extend_ttl`, causing silent query history truncation
+
+<!-- handsoff-issue-435 -->
+- #435: `fleet_management_contract` persistent storage mutation of `DataKey::FleetCounter` misses `extend_ttl`, permanently bricking fleet creation upon expiration
+
+<!-- handsoff-issue-566 -->
+- #566: Dispute: Implement Appeal Grace Period for Contested Dispute Resolutions
+
+<!-- handsoff-issue-567 -->
+- #567: Dispute: Record Dispute Resolution Reason Code in DisputeCase Record
+
+<!-- handsoff-issue-568 -->
+- #568: Dispute: Extend Storage TTL on Evidence Entries in Dispute Resolution
+
+<!-- handsoff-issue-569 -->
+- #569: Dispute: Restrict Dispute Creation on Already Delivered Deliveries Beyond Allowed Window
+
+<!-- handsoff-issue-739 -->
+- #739: Add real ScVal fixtures to client decoder tests

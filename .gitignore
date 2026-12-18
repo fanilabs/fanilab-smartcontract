@@ -15,6 +15,21 @@ Cargo.lock
 *.lib
 *.rsp
 
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+
+# Node / TypeScript SDK artifacts
+node_modules/
+sdk/typescript/dist/
+sdk/typescript/coverage/
+coverage/
+
+# Logs and OS cruft
+*.log
+.DS_Store
+
 # Soroban test snapshots
 test_snapshots/
 # proptest failure-seed files

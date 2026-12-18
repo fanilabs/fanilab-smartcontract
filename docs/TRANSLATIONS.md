@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Arabic (ar)
+- [ERROR_CODES.md](ar/ERROR_CODES.md) - مرجع رموز الأخطاء
+- [DEPLOYMENT.md](ar/DEPLOYMENT.md) - النشر
+- [API.md](ar/API.md) - مرجع واجهة برمجة عقود FaniLab الذكية
+- [sdk/typescript/README.md](ar/sdk/typescript/README.md) - حزمة تطوير FaniLab لِـ TypeScript
+- Contributions welcome for additional translations (README.md and CONTRIBUTING.md not yet translated into Arabic)
+
 ## Directory Structure
 
 Translated documentation is organized by language code in the `docs/` directory:
@@ -28,12 +35,22 @@ Translated documentation is organized by language code in the `docs/` directory:
 docs/
 ├── README.md              # English (master)
 ├── CONTRIBUTING.md        # English (master)
+├── ERROR_CODES.md          # English (master)
+├── DEPLOYMENT.md           # English (master)
+├── API.md                  # English (master)
 ├── fr/
 │   └── README.md         # French translation
 ├── pt/
 │   └── README.md         # Portuguese translation
-└── sw/
-    └── README.md         # Swahili translation
+├── sw/
+│   └── README.md         # Swahili translation
+└── ar/
+    ├── ERROR_CODES.md     # Arabic translation
+    ├── DEPLOYMENT.md      # Arabic translation
+    ├── API.md             # Arabic translation
+    └── sdk/
+        └── typescript/
+            └── README.md  # Arabic translation of sdk/typescript/README.md
 ```
 
 ## Contributing Translations
@@ -70,7 +87,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Spanish  | ❌     | ❌           | ❌         | Needed |
-| Arabic   | ❌     | ❌           | ❌         | Needed |
+| Arabic   | ❌     | ❌           | ✅ (ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
 ## Language Selection

@@ -48,6 +48,17 @@ pub const MAX_CO_SIGNERS: u32 = MAX_SIGNERS_PER_FLEET;
 pub const TREASURY_CHANGE_TIMELOCK_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 pub const PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 
+/// Validity window for a pending driver invitation (Issue #829).
+///
+/// A `Pending` invitation is only acceptable while the ledger timestamp is
+/// strictly less than `invited_at + DRIVER_INVITE_VALIDITY_SECONDS`. Once
+/// that deadline passes the invitation is expired: `accept_fleet_invite`
+/// rejects it with `FleetError::InviteExpired` (leaving roster counts
+/// untouched) and `add_driver_to_fleet` may issue a fresh invitation that
+/// replaces the stale one. The deadline is inspectable via
+/// `get_driver_invite_expiry`.
+pub const DRIVER_INVITE_VALIDITY_SECONDS: u64 = 7 * 24 * 60 * 60; // 7 days
+
 fn require_escrow_not_paused(env: &Env) {
     let Some(escrow_contract) = env
         .storage()
@@ -173,6 +184,9 @@ pub enum FleetError {
     NoPendingContractChange = 15,
     ContractChangeTimelockNotElapsed = 16,
     NoPendingOwnerReassignment = 17,
+    /// The pending driver invitation has passed its expiry deadline
+    /// (Issue #829). The driver must be re-invited.
+    InviteExpired = 18,
 }
 
 #[contracttype]
@@ -226,6 +240,9 @@ pub enum DataKey {
     Fleet(u64),
     /// Persistent key — driver's status within a fleet (Pending | Active).
     DriverFleet(u64, Address),
+    /// Persistent key — expiry metadata for a pending driver invitation
+    /// (Issue #829).
+    DriverInviteExpiry(u64, Address),
     /// Persistent key — one active roster entry, keyed by fleet and index.
     FleetRoster(u64, u32),
     /// Persistent key — monotonically incrementing roster generation for a
@@ -255,6 +272,14 @@ pub struct PendingContractAddress {
 pub struct PendingFleetOwnerReassignment {
     pub new_owner: Address,
     pub admin: Address,
+}
+
+/// Expiry metadata for a pending driver invitation (Issue #829).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingDriverInvite {
+    pub invited_at: u64,
+    pub expires_at: u64,
 }
 
 /// One page of a fleet's active driver roster, tagged with the roster
@@ -679,6 +704,72 @@ impl FleetManagementContract {
         );
     }
 
+    /// Cancel a pending owner reassignment proposal (Issue #830).
+    ///
+    /// Only the contract admin may call this — the same authority required to
+    /// propose a reassignment via `admin_reassign_fleet_owner`. Cancelling
+    /// clears the pending target so the fleet owner, signer configuration and
+    /// treasury are left completely unchanged, and the previously proposed
+    /// target can no longer accept the stale proposal.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn cancel_pending_owner_reassignment(env: Env, admin: Address, fleet_id: u64) {
+        env.storage().instance().extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        admin.require_auth();
+
+        if !is_admin(&env, &admin) {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+
+        let fleet_key = DataKey::Fleet(fleet_id);
+        let _: FleetProfile = env
+            .storage()
+            .persistent()
+            .get(&fleet_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+
+        let pending_key = DataKey::PendingFleetOwnerReassignment(fleet_id);
+        let pending: PendingFleetOwnerReassignment = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::NoPendingOwnerReassignment));
+
+        env.storage().persistent().remove(&pending_key);
+
+        env.events().publish(
+            (Symbol::new(&env, "fleet_owner_reassignment_cancelled"),),
+            (fleet_id, admin, pending.new_owner),
+        );
+    }
+
+    /// Accept a pending owner reassignment proposal (Issue #69).
+    ///
+    /// The proposed new owner must authorize this call. The pending proposal
+    /// must still exist and must name the caller as the target, so a proposal
+    /// that was replaced or cancelled (Issue #830) can never be accepted.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn accept_fleet_owner_reassignment(env: Env, fleet_id: u64, new_owner: Address) {
+        env.storage().instance().extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        new_owner.require_auth();
+
+        let fleet_key = DataKey::Fleet(fleet_id);
+        let mut profile: FleetProfile = env
+            .storage()
+            .persistent()
+            .get(&fleet_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound));
+
+        let pending_key = DataKey::PendingFleetOwnerReassignment(fleet_id);
+        let pending: PendingFleetOwnerReassignment = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .unwrap_or_else(|| panic_with_error!(&env, FleetError::NoPendingOwnerReassignment));
+
+        if pending.new_owner != new_owner {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+
         if new_owner == profile.treasury {
             panic_with_error!(&env, FleetError::InvalidConfiguration);
         }
@@ -971,13 +1062,24 @@ impl FleetManagementContract {
 
         let invite_key = DataKey::DriverFleet(fleet_id, driver.clone());
 
+        let expiry_key = DataKey::DriverInviteExpiry(fleet_id, driver.clone());
+        let now = env.ledger().timestamp();
+
         // Guard: do not overwrite an existing invite or active membership.
-        // Removed drivers may be re-invited.
+        // Removed drivers may be re-invited, and an expired pending invite
+        // may be replaced by a fresh invitation (Issue #829).
         if env.storage().persistent().has(&invite_key) {
             let existing: DriverFleetStatus = env.storage().persistent().get(&invite_key).unwrap();
             match existing {
                 DriverFleetStatus::Pending => {
-                    panic_with_error!(&env, FleetError::DriverAlreadyInvited)
+                    let expired = env
+                        .storage()
+                        .persistent()
+                        .get::<_, PendingDriverInvite>(&expiry_key)
+                        .is_some_and(|invite| now >= invite.expires_at);
+                    if !expired {
+                        panic_with_error!(&env, FleetError::DriverAlreadyInvited)
+                    }
                 }
                 DriverFleetStatus::Active => {
                     panic_with_error!(&env, FleetError::DriverAlreadyActive)
@@ -988,7 +1090,7 @@ impl FleetManagementContract {
             }
         }
 
-        // Record the pending invite.
+        // Record the pending invite and its expiry metadata.
         env.storage()
             .persistent()
             .set(&invite_key, &DriverFleetStatus::Pending);
@@ -998,11 +1100,35 @@ impl FleetManagementContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        let expires_at = now.saturating_add(DRIVER_INVITE_VALIDITY_SECONDS);
+        env.storage().persistent().set(
+            &expiry_key,
+            &PendingDriverInvite {
+                invited_at: now,
+                expires_at,
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &expiry_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
         // Emit event.
         env.events().publish(
             (events::driver_invited(&env),),
             DriverInvitedEvent { fleet_id, driver },
         );
+    }
+
+    /// Return the expiry timestamp of a pending driver invitation, if one
+    /// exists (Issue #829). Returns `None` when the driver has no pending
+    /// invitation or no expiry metadata was recorded.
+    pub fn get_driver_invite_expiry(env: Env, fleet_id: u64, driver: Address) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get::<_, PendingDriverInvite>(&DataKey::DriverInviteExpiry(fleet_id, driver))
+            .map(|invite| invite.expires_at)
     }
 
     // ── Issue #109 — cancel_invite ─────────────────────────────────────────────
@@ -1065,6 +1191,11 @@ impl FleetManagementContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+
+        // The invitation is no longer pending; drop its expiry metadata.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::DriverInviteExpiry(fleet_id, driver));
     }
 
     // ── Issue #69 — accept_fleet_invite ───────────────────────────────────────
@@ -1119,6 +1250,19 @@ impl FleetManagementContract {
             DriverFleetStatus::Removed => panic_with_error!(&env, FleetError::InviteNotFound),
         }
 
+        // Reject an expired invitation before any state mutation so roster
+        // counts and `total_active_drivers` remain unchanged (Issue #829).
+        let expiry_key = DataKey::DriverInviteExpiry(fleet_id, driver.clone());
+        if let Some(invite) = env
+            .storage()
+            .persistent()
+            .get::<_, PendingDriverInvite>(&expiry_key)
+        {
+            if env.ledger().timestamp() >= invite.expires_at {
+                panic_with_error!(&env, FleetError::InviteExpired);
+            }
+        }
+
         // Guard against unbounded roster growth before changing membership state.
         if profile.total_active_drivers >= MAX_ROSTER_SIZE {
             panic_with_error!(&env, FleetError::RosterFull);
@@ -1133,6 +1277,9 @@ impl FleetManagementContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+
+        // The invitation has been consumed; drop its expiry metadata.
+        env.storage().persistent().remove(&expiry_key);
 
         // Update active driver count on the fleet profile.
         profile.total_active_drivers += 1;
@@ -1255,6 +1402,11 @@ impl FleetManagementContract {
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
+
+        // Any pending invitation metadata is no longer relevant.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::DriverInviteExpiry(fleet_id, driver.clone()));
 
         // Membership changed: bump the roster generation so paged readers can
         // detect that their snapshot is stale (Issue #836).

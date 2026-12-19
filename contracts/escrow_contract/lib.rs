@@ -33,6 +33,10 @@ pub mod constants {
     /// claim it permissionlessly via `release_expired_holdback`.
     /// Admin-configurable via `set_holdback_window`, subject to
     /// `MIN_HOLDBACK_WINDOW_SECONDS` (Issue #192).
+    ///
+    /// Issue #828: the window is snapshotted as a per-escrow deadline when the
+    /// escrow enters `Holdback`; later changes to the setting apply only to
+    /// escrows that enter `Holdback` afterwards.
     pub const DEFAULT_HOLDBACK_WINDOW_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
     /// Minimum permitted holdback window. Mirrors the
     /// `MIN_DISPUTE_TIME_LIMIT` precedent in `dispute_resolution_contract`:
@@ -152,6 +156,11 @@ fn apply_freeze_funds(env: &Env, actor: &Address, delivery_id: u64) {
             record.disputed_by = Some(actor.clone());
             record.disputed_at = Some(env.ledger().timestamp());
             save_escrow(env, delivery_id, &record);
+            // Issue #828: leaving `Holdback` invalidates the snapshotted
+            // recovery deadline.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::HoldbackDeadline(delivery_id));
             env.events().publish(
                 (Symbol::new(env, "funds_frozen"), delivery_id),
                 (actor.clone(), env.ledger().timestamp()),
@@ -231,6 +240,9 @@ fn get_settlement_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::SettlementContract)
 }
 
+/// Current holdback window (seconds). Used only when an escrow *enters*
+/// `Holdback` (to snapshot its recovery deadline) and as the legacy fallback
+/// for records that predate the stored deadline (Issue #828).
 fn get_holdback_window(env: &Env) -> u64 {
     env.storage()
         .instance()
@@ -515,6 +527,11 @@ fn settle_holdback_escrow(env: &Env, delivery_id: u64, mut record: EscrowRecord)
     // below, per checks-effects-interactions.
     record.status = EscrowStatus::Released;
     save_escrow(env, delivery_id, &record);
+    // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+    // recovery deadline.
+    env.storage()
+        .persistent()
+        .remove(&DataKey::HoldbackDeadline(delivery_id));
 
     let total_locked_key = DataKey::TotalLocked(record.token.clone());
     let current_total: i128 = env
@@ -589,6 +606,16 @@ enum DataKey {
     /// permissionlessly. Falls back to `DEFAULT_HOLDBACK_WINDOW_SECONDS`
     /// when unset (Issue #192).
     HoldbackWindow,
+    /// Snapshot of the recovery deadline (ledger timestamp) for an escrow in
+    /// `Holdback`, captured when it entered `Holdback` (Issue #828).
+    ///
+    /// Timing configuration changes (`set_holdback_window`) apply only to
+    /// escrows that enter `Holdback` afterwards; records already waiting keep
+    /// the deadline stored here. Pre-existing `Holdback` records written before
+    /// this key existed have no entry: on first read the deadline is derived
+    /// from `holdback_started_at` + the current window and written back, so
+    /// storage stays compatible without a migration.
+    HoldbackDeadline(u64),
 }
 
 /// Bounded-page index layout: each owner/kind pair stores its delivery IDs in
@@ -1426,6 +1453,17 @@ impl EscrowContract {
         record.status = EscrowStatus::Holdback;
         record.holdback_started_at = Some(timestamp);
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: snapshot the recovery deadline at the moment the escrow
+        // enters `Holdback` so later `set_holdback_window` changes (shorter or
+        // longer) only affect escrows that enter `Holdback` afterwards.
+        let deadline = timestamp.saturating_add(get_holdback_window(&env));
+        let deadline_key = DataKey::HoldbackDeadline(delivery_id);
+        env.storage().persistent().set(&deadline_key, &deadline);
+        env.storage().persistent().extend_ttl(
+            &deadline_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (Symbol::new(&env, "escrow_holdback_marked"), delivery_id),
             (caller, timestamp),
@@ -1481,6 +1519,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Released;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1591,6 +1634,11 @@ impl EscrowContract {
         {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
+        // Issue #828: a refunded escrow leaves `Holdback`, so its snapshotted
+        // recovery deadline is no longer meaningful.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         // Balance verification guard: confirm contract holds sufficient funds before transfer
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
@@ -1625,6 +1673,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Refunded;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1694,6 +1747,11 @@ impl EscrowContract {
         record.disputed_by = Some(caller.clone());
         record.disputed_at = Some(timestamp);
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow is no longer in `Holdback`; drop its
+        // snapshotted recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         env.events().publish(
             (events::delivery_disputed(&env),),
             shared_types::DeliveryDisputedEvent {
@@ -1769,6 +1827,11 @@ impl EscrowContract {
         };
 
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1862,6 +1925,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Split;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1952,6 +2020,14 @@ impl EscrowContract {
     /// `freeze_funds` — is unaffected: this only ever accepts `Holdback`, so
     /// once an escrow is frozen it falls back to admin arbitration exactly
     /// as before.
+    ///
+    /// Issue #828: the deadline is the one snapshotted when the escrow entered
+    /// `Holdback` (`DataKey::HoldbackDeadline`), not a recomputation from the
+    /// live `HoldbackWindow` setting. Changing the window afterwards therefore
+    /// applies only to escrows that enter `Holdback` later. For records that
+    /// entered `Holdback` before the snapshot key existed, the deadline is
+    /// derived once from `holdback_started_at` + the current window and
+    /// persisted, preserving storage compatibility without a migration.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn release_expired_holdback(env: Env, delivery_id: u64) {
         require_not_paused(&env);
@@ -1959,13 +2035,26 @@ impl EscrowContract {
         if record.status != EscrowStatus::Holdback {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
-        // `mark_holdback_escrow` is the only path into `Holdback` and always
-        // sets this, but fall back to a typed rejection rather than a panic
-        // on unwrap if that invariant is ever violated.
-        let holdback_started_at = record
-            .holdback_started_at
-            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::InvalidState));
-        let deadline = holdback_started_at.saturating_add(get_holdback_window(&env));
+        let deadline_key = DataKey::HoldbackDeadline(delivery_id);
+        let deadline: u64 = match env.storage().persistent().get(&deadline_key) {
+            Some(deadline) => deadline,
+            None => {
+                // Legacy record: no deadline was snapshotted on entry. Derive
+                // it from the entry timestamp and the current window, then
+                // persist it so subsequent reads are stable.
+                let holdback_started_at = record
+                    .holdback_started_at
+                    .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::InvalidState));
+                let derived = holdback_started_at.saturating_add(get_holdback_window(&env));
+                env.storage().persistent().set(&deadline_key, &derived);
+                env.storage().persistent().extend_ttl(
+                    &deadline_key,
+                    ttl::LEDGER_TTL_THRESHOLD,
+                    ttl::LEDGER_TTL_EXTEND_TO,
+                );
+                derived
+            }
+        };
         if env.ledger().timestamp() < deadline {
             panic_with_error!(&env, FaniLabError::TimelockNotElapsed);
         }
@@ -1978,6 +2067,10 @@ impl EscrowContract {
         );
     }
 
+    /// Update the holdback window used for escrows that enter `Holdback` from
+    /// now on. Escrows already waiting in `Holdback` keep the deadline
+    /// snapshotted at entry (Issue #828), so shortening or extending this
+    /// setting never retroactively changes their recovery time.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn set_holdback_window(env: Env, admin: Address, new_window_seconds: u64) {
         admin.require_auth();
@@ -2001,6 +2094,15 @@ impl EscrowContract {
     /// `DEFAULT_HOLDBACK_WINDOW_SECONDS` when the admin has never set one.
     pub fn get_holdback_window(env: Env) -> u64 {
         get_holdback_window(&env)
+    }
+
+    /// Recovery deadline (ledger timestamp) snapshotted for an escrow in
+    /// `Holdback`, or `None` if the escrow is not in `Holdback` / has no
+    /// stored deadline yet (Issue #828).
+    pub fn get_holdback_deadline(env: Env, delivery_id: u64) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::HoldbackDeadline(delivery_id))
     }
 
     /// Returns `true` if an escrow record exists for the given `delivery_id`.
@@ -2104,6 +2206,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Refunded;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         env.storage().persistent().set(
             &total_locked_key,
             &current_total.saturating_sub(record.amount),

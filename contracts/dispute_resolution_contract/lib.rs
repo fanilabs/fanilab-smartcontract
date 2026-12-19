@@ -151,6 +151,10 @@ pub enum DataKey {
     DisputeTimeLimit,
     DisputeResolutionLimit,
     Dispute(DeliveryId),
+    /// Snapshot of the force-resolution deadline captured when the dispute was
+    /// opened (Issue #828). Later changes to `DisputeResolutionLimit` apply only
+    /// to disputes opened afterwards.
+    ResolutionDeadline(DeliveryId),
     PendingResolution(DeliveryId),
     DisputeReputationPenalty,
     DisputeReputationReward,
@@ -164,7 +168,7 @@ pub enum DataKey {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ResolutionVerdict {
+pub enum ResolutionVerdict {
     RefundSender,
     PayDriver,
     Split(u32),
@@ -175,6 +179,18 @@ enum ResolutionVerdict {
 struct PendingResolution {
     approver: Address,
     verdict: ResolutionVerdict,
+}
+
+/// Public, read-only view of a pending high-value resolution approval
+/// (Issue #831). Exposes the proposed verdict, the split basis points when the
+/// verdict is `Split(bps)`, and the first approver so a second mediator (or any
+/// observer) can inspect the complete proposed action before co-signing.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingResolutionView {
+    pub approver: Address,
+    pub verdict: ResolutionVerdict,
+    pub split_bps: Option<u32>,
 }
 
 /// Number of dispute IDs stored per index page.  Matches the paging
@@ -255,11 +271,14 @@ impl DisputeResolutionContract {
             }
         }
 
+        // A competing verdict (or a re-proposal by the same/another admin)
+        // replaces the stored pending entry so observers can always inspect the
+        // most recent proposal through `get_pending_resolution` (Issue #831).
         env.storage().persistent().set(
             &key,
             &PendingResolution {
                 approver: caller.clone(),
-                verdict,
+                verdict: verdict.clone(),
             },
         );
         env.storage().persistent().extend_ttl(
@@ -272,7 +291,7 @@ impl DisputeResolutionContract {
                 Symbol::new(env, "resolution_approval_requested"),
                 delivery_id,
             ),
-            (caller.clone(), escrow_amount),
+            (caller.clone(), escrow_amount, verdict),
         );
         false
     }
@@ -899,10 +918,11 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::DuplicateDelivery);
         }
 
+        let raised_at = env.ledger().timestamp();
         let dispute = DisputeCase {
             delivery_id,
             status: DisputeStatus::Open,
-            raised_at: env.ledger().timestamp(),
+            raised_at,
             raised_by: caller.clone(),
             evidence_hashes: Vec::new(&env),
             resolved_at: None,
@@ -912,6 +932,21 @@ impl DisputeResolutionContract {
         env.storage().persistent().set(&dispute_key, &dispute);
         env.storage().persistent().extend_ttl(
             &dispute_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
+        // Issue #828: snapshot the force-resolution deadline at dispute-open
+        // time so later changes to `DisputeResolutionLimit` affect only
+        // disputes opened afterwards.
+        let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+        let deadline_key = DataKey::ResolutionDeadline(delivery_id);
+        env.storage().persistent().set(
+            &deadline_key,
+            &raised_at.saturating_add(resolution_limit),
+        );
+        env.storage().persistent().extend_ttl(
+            &deadline_key,
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
@@ -1391,10 +1426,31 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
 
-        // Check 3: Verify the resolution window has elapsed
-        let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+        // Check 3: Verify the resolution window has elapsed.
+        //
+        // Issue #828: the deadline is the one snapshotted when the dispute was
+        // opened, so a later `set_dispute_resolution_limit` cannot retroactively
+        // shorten or extend the recovery time of an already-waiting dispute.
+        // Disputes created before this snapshot existed fall back to
+        // `raised_at + current limit`, and that derived deadline is persisted on
+        // first read so subsequent configuration changes cannot move it either.
         let current_time = env.ledger().timestamp();
-        if current_time <= dispute.raised_at.saturating_add(resolution_limit) {
+        let deadline_key = DataKey::ResolutionDeadline(delivery_id);
+        let deadline: u64 = match env.storage().persistent().get::<_, u64>(&deadline_key) {
+            Some(stored) => stored,
+            None => {
+                let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+                let derived = dispute.raised_at.saturating_add(resolution_limit);
+                env.storage().persistent().set(&deadline_key, &derived);
+                env.storage().persistent().extend_ttl(
+                    &deadline_key,
+                    ttl::LEDGER_TTL_THRESHOLD,
+                    ttl::LEDGER_TTL_EXTEND_TO,
+                );
+                derived
+            }
+        };
+        if current_time <= deadline {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
@@ -1546,6 +1602,33 @@ impl DisputeResolutionContract {
             .persistent()
             .get(&dispute_key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound))
+    }
+
+    /// Read-only view of the pending high-value resolution approval for a
+    /// dispute (Issue #831). Returns `None` when no approval is pending — i.e.
+    /// before any proposal, after the second admin co-signs and the resolution
+    /// completes, or after the pending entry has been replaced and consumed.
+    /// When present, the view exposes the proposed verdict, the split basis
+    /// points for a `Split` verdict, and the first approver.
+    pub fn get_pending_resolution(
+        env: Env,
+        delivery_id: DeliveryId,
+    ) -> Option<PendingResolutionView> {
+        let key = DataKey::PendingResolution(delivery_id);
+        env.storage()
+            .persistent()
+            .get::<_, PendingResolution>(&key)
+            .map(|pending| {
+                let split_bps = match pending.verdict {
+                    ResolutionVerdict::Split(bps) => Some(bps),
+                    _ => None,
+                };
+                PendingResolutionView {
+                    approver: pending.approver,
+                    verdict: pending.verdict,
+                    split_bps,
+                }
+            })
     }
 }
 

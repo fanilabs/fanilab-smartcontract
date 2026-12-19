@@ -134,6 +134,10 @@ export class FleetManagementClient {
     await this.invoker.call('accept_fleet_owner_reassignment', [address(newOwner), u64(fleetId)], options);
   }
 
+  async cancelPendingOwnerReassignment(params: FleetManagementTypes.CancelPendingOwnerReassignmentParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('cancel_pending_owner_reassignment', [address(params.caller), u64(params.fleetId)], options);
+  }
+
   async adminForceUpdateTreasury(params: FleetManagementTypes.AdminForceUpdateTreasuryParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('admin_force_update_treasury', [address(params.admin), u64(params.fleetId), address(params.newTreasury)], options);
   }
@@ -161,6 +165,16 @@ export class FleetManagementClient {
 
   async acceptFleetInvite(params: FleetManagementTypes.AcceptFleetInviteParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('accept_fleet_invite', [u64(params.fleetId), address(params.driver)], options);
+  }
+
+  /**
+   * Return the ledger timestamp at which a pending driver invitation expires,
+   * or `null` when the driver has no pending invitation for the fleet.
+   * Exposes the on-chain `get_driver_invite_expiry` read getter.
+   */
+  async getDriverInviteExpiry(fleetId: bigint, driver: string, options?: ContractInvokeOptions): Promise<bigint | null> {
+    const result = await this.invoker.call('get_driver_invite_expiry', [u64(fleetId), address(driver)], options);
+    return result == null ? null : BigInt(String(result));
   }
 
   async removeDriverFromFleet(params: FleetManagementTypes.RemoveDriverFromFleetParams, options?: ContractInvokeOptions): Promise<void> {

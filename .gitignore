@@ -18,15 +18,29 @@ target/
 
 # Node / TypeScript SDK artifacts
 node_modules/
+**/node_modules/
 sdk/typescript/dist/
 sdk/typescript/coverage/
 coverage/
+**/coverage/
+.npm/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.nyc_output/
 
 # Logs and OS cruft
 *.log
 .DS_Store
+Thumbs.db
+*.swp
+.idea/
 
-# Soroban test snapshots
+# Soroban test snapshots (emitted by `#[contracttestfn]` / test env assertions)
+test_snapshots/
+**/test_snapshots/
+# proptest failure-seed files
+**/proptest-regressions/
 # ── Soroban / Stellar ─────────────────────────────────────────────────────────
 # Compiled WASM output (checked in only when intentionally published)
 *.wasm

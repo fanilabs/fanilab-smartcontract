@@ -121,3 +121,39 @@ export interface GetFleetRosterParams {
    */
   limit?: number;
 }
+
+/**
+ * Parameters for querying the current roster generation of a fleet.
+ */
+export interface GetRosterGenerationParams {
+  fleetId: bigint;
+}
+
+/**
+ * A single page of a fleet's driver roster, tagged with the roster
+ * generation it was read from.
+ *
+ * The contract increments `generation` on every membership change
+ * (invite accepted, driver removed, etc.). Because removal swaps the last
+ * roster member into the vacated slot, indices are not stable across
+ * membership changes. Clients paging through a roster MUST compare the
+ * `generation` of each page against the first page's generation and
+ * restart enumeration from `offset = 0` whenever it changes.
+ */
+export interface RosterPage {
+  /** Monotonically increasing roster generation at the time of the read. */
+  generation: number;
+  /** Driver addresses in this page, in roster index order. */
+  drivers: string[];
+}
+
+/**
+ * Result of the `has_fleet` existence query.
+ *
+ * `has_fleet` never panics and requires no authorization. It returns
+ * `false` for unknown fleet IDs and `true` for both active and inactive
+ * existing fleets. Use it to distinguish an existing fleet with an empty
+ * roster from a nonexistent fleet, since `get_fleet_roster` returns an
+ * empty list in both cases.
+ */
+export type HasFleetResult = boolean;

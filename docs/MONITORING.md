@@ -41,6 +41,9 @@ of them sign a transaction or mutate state.
 ```bash
 # Whether delivery_contract currently requires KYC-verified drivers (Issue #976)
 ./scripts/inspection/delivery-get-require-kyc.sh <network> <delivery-contract-address>
+
+# The escrow_contract address delivery_contract is wired to (Issue #977)
+./scripts/inspection/delivery-get-escrow-contract.sh <network> <delivery-contract-address>
 ```
 
 ### Stellar Horizon API

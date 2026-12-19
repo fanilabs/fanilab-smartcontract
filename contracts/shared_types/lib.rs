@@ -33,6 +33,9 @@ pub enum FaniLabError {
     LimitExceeded = 12,
     /// A requested timelocked operation was attempted before its delay elapsed.
     TimelockNotElapsed = 13,
+    /// A pending driver invitation has passed its expiry timestamp and can no
+    /// longer be accepted. The fleet may issue a fresh invitation instead.
+    InviteExpired = 14,
 }
 
 // Event topic constants for on-chain event tracking
@@ -69,6 +72,9 @@ pub mod events {
     pub const FLEET_REACTIVATED: &str = "fleet_reactivated";
     pub const FLEET_OWNER_REASSIGNED: &str = "fleet_owner_reassigned";
     pub const FLEET_TREASURY_FORCE_UPDATED: &str = "fleet_treasury_force_updated";
+    pub const FLEET_OWNER_REASSIGNMENT_CANCELLED: &str = "fleet_owner_reassignment_cancelled";
+    pub const DRIVER_INVITE_EXPIRED: &str = "driver_invite_expired";
+    pub const DRIVER_INVITE_REINVITED: &str = "driver_invite_reinvited";
 
     // Dispute resolution topics
     pub const DISPUTE_RAISED: &str = "dispute_raised";
@@ -76,6 +82,7 @@ pub mod events {
     pub const DISPUTE_RESOLVED_REFUND: &str = "dispute_resolved_refund";
     pub const DISPUTE_RESOLVED_SPLIT: &str = "dispute_resolved_split";
     pub const DISPUTE_RESOLVED_PAYOUT: &str = "dispute_resolved_payout";
+    pub const RESOLUTION_APPROVAL_REQUESTED: &str = "resolution_approval_requested";
 
     // Identity and reputation topics
     pub const DRIVER_REGISTERED: &str = "driver_registered";
@@ -197,6 +204,24 @@ pub mod events {
         Symbol::new(env, FLEET_TREASURY_FORCE_UPDATED)
     }
 
+    /// Emitted when a pending owner-recovery proposal is explicitly withdrawn
+    /// by the admin, clearing the pending target without naming a replacement.
+    pub fn fleet_owner_reassignment_cancelled(env: &Env) -> Symbol {
+        Symbol::new(env, FLEET_OWNER_REASSIGNMENT_CANCELLED)
+    }
+
+    /// Emitted when a pending driver invitation is observed to have expired
+    /// (e.g. an acceptance attempt is rejected because the invitation lapsed).
+    pub fn driver_invite_expired(env: &Env) -> Symbol {
+        Symbol::new(env, DRIVER_INVITE_EXPIRED)
+    }
+
+    /// Emitted when a fleet re-invites a driver whose previous invitation had
+    /// expired, replacing the stale pending record with a fresh expiry.
+    pub fn driver_invite_reinvited(env: &Env) -> Symbol {
+        Symbol::new(env, DRIVER_INVITE_REINVITED)
+    }
+
     // Dispute resolution events
     pub fn dispute_raised(env: &Env) -> Symbol {
         Symbol::new(env, DISPUTE_RAISED)
@@ -216,6 +241,13 @@ pub mod events {
 
     pub fn dispute_resolved_payout(env: &Env) -> Symbol {
         Symbol::new(env, DISPUTE_RESOLVED_PAYOUT)
+    }
+
+    /// Emitted when the first mediator approves a high-value resolution and a
+    /// second distinct approval is required. Carries the proposed verdict so
+    /// observers can distinguish competing proposals.
+    pub fn resolution_approval_requested(env: &Env) -> Symbol {
+        Symbol::new(env, RESOLUTION_APPROVAL_REQUESTED)
     }
 
     // Identity and reputation events
@@ -552,6 +584,46 @@ pub struct FleetTreasuryForceUpdatedEvent {
     pub new_treasury: Address,
 }
 
+/// Emitted when a pending owner-recovery proposal is explicitly cancelled by
+/// the admin. The fleet owner, signer configuration and treasury are left
+/// untouched; only the pending target is cleared.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FleetOwnerReassignmentCancelledEvent {
+    /// Fleet whose pending owner reassignment was cancelled.
+    pub fleet_id: u64,
+    /// Admin address that cancelled the proposal.
+    pub admin: Address,
+    /// The pending owner target that was discarded.
+    pub cancelled_new_owner: Address,
+}
+
+/// Emitted when a pending driver invitation is rejected because it has passed
+/// its recorded expiry timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriverInviteExpiredEvent {
+    /// Fleet the expired invitation belonged to.
+    pub fleet_id: u64,
+    /// Driver address whose invitation had expired.
+    pub driver: Address,
+    /// Ledger timestamp at which the invitation expired.
+    pub expired_at: u64,
+}
+
+/// Emitted when a fleet issues a fresh invitation to a driver whose previous
+/// invitation had expired.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DriverInviteReinvitedEvent {
+    /// Fleet issuing the fresh invitation.
+    pub fleet_id: u64,
+    /// Driver address being re-invited.
+    pub driver: Address,
+    /// Ledger timestamp at which the new invitation expires.
+    pub expires_at: u64,
+}
+
 // ── Dispute resolution event payloads ────────────────────────────────────────
 
 #[contracttype]
@@ -592,6 +664,25 @@ pub struct DisputeResolvedPayoutEvent {
     pub delivery_id: u64,
     /// Admin address that resolved the dispute.
     pub caller: Address,
+}
+
+/// Emitted when the first mediator approves a high-value resolution and a
+/// second distinct approval is still required. Unlike the legacy
+/// caller+amount payload, this carries the proposed verdict (and split basis
+/// points when applicable) so observers can distinguish competing proposals.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingResolutionRequestedEvent {
+    /// Delivery identifier the pending resolution applies to.
+    pub delivery_id: u64,
+    /// First mediator that approved the proposed resolution.
+    pub caller: Address,
+    /// Escrow amount under dispute at the time of the request.
+    pub amount: i128,
+    /// Proposed verdict awaiting a second approval.
+    pub verdict: ResolutionVerdict,
+    /// Split basis points when `verdict` is `ResolutionVerdict::Split`.
+    pub split_bps: Option<u32>,
 }
 
 // ── Identity and reputation event payloads ───────────────────────────────────
@@ -661,6 +752,16 @@ pub struct KycStatusUpdatedEvent {
     pub kyc_verified: bool,
 }
 
+/// Emitted when a driver's reputation score is increased.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* adjustment (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the ceiling. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationIncreasedEvent {
@@ -668,27 +769,67 @@ pub struct ReputationIncreasedEvent {
     pub driver: Address,
     /// Delivery identifier that triggered the change.
     pub delivery_id: u64,
-    /// Points added to the driver's reputation score.
+    /// Requested points added to the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping.
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
 
+/// Emitted when a driver's reputation score is decreased.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* deduction (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the floor. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationDecreasedEvent {
     /// Driver address whose reputation was decreased.
     pub driver: Address,
-    /// Points deducted from the driver's reputation score.
+    /// Requested points deducted from the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping
+    /// (zero or negative).
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
 
+/// Emitted when a driver receives a flat reputation award.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* award (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the ceiling. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationAwardedEvent {
     /// Driver address that received a flat reputation award.
     pub driver: Address,
-    /// Points added to the driver's reputation score (post-cap value may be lower).
+    /// Requested points added to the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping.
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
+=======
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -825,6 +966,51 @@ pub fn is_admin(env: &soroban_sdk::Env, caller: &soroban_sdk::Address) -> bool {
     }
 }
 
+/// A recovery deadline captured at the moment a record entered a waiting
+/// state, so later changes to the governing timing configuration do not
+/// retroactively move the deadline of records already waiting (Issue #828).
+///
+/// Policy: timing configuration changes (holdback window, resolution limit)
+/// affect **only new records**. Records already waiting keep the deadline
+/// stored here. Storage compatibility: this is an additive `#[contracttype]`
+/// written alongside the existing `holdback_started_at` / `disputed_at`
+/// fields; records persisted before this type existed have no stored deadline
+/// and fall back to deriving one from the current configuration.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryDeadline {
+    /// Absolute ledger timestamp at which the waiting record becomes
+    /// recoverable (holdback release or forced dispute resolution).
+    pub deadline: u64,
+}
+
+/// Public mirror of the dispute contract's resolution verdict so the pending
+/// resolution can be inspected across the contract boundary (Issue #831).
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+pub enum ResolutionVerdict {
+    /// Refund the escrowed funds to the sender.
+    RefundSender,
+    /// Release the escrowed funds to the driver.
+    PayDriver,
+    /// Split the escrowed funds using the given basis points to the driver.
+    Split(u32),
+}
+
+/// Read-only view of a pending high-value resolution awaiting a second
+/// mediator approval (Issue #831). Returned as `None`/absent once the
+/// resolution completes or is replaced.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingResolutionView {
+    /// Proposed verdict awaiting a second approval.
+    pub verdict: ResolutionVerdict,
+    /// Split basis points when `verdict` is `ResolutionVerdict::Split`.
+    pub split_bps: Option<u32>,
+    /// First mediator that approved the proposed resolution.
+    pub approver: Address,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowRecord {
@@ -914,6 +1100,19 @@ impl CargoDescriptor {
     }
 }
 
+/// On-chain delivery metadata.
+///
+/// **Visibility:** every field of this struct is written to the contract's
+/// persistent storage and is therefore publicly inspectable by anyone reading
+/// the ledger (and by any indexer consuming emitted events). Nothing here is
+/// confidential. Callers must store only non-sensitive references — for
+/// example a coarse region code or an opaque off-chain record ID — and keep
+/// detailed addresses, contact details, and precise locations in their own
+/// off-chain systems.
+///
+/// **Deletion:** removing or deleting local application data does not erase
+/// historical ledger data. Values written here (and the events that reference
+/// them) remain part of the chain's history and cannot be retracted.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeliveryMetadata {
@@ -923,10 +1122,23 @@ pub struct DeliveryMetadata {
     /// (rather than removed) so a `DeliveryMetadata` read back from storage
     /// is self-describing without a second lookup.
     pub delivery_id: u64,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub origin: String,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub destination: String,
+    /// Publicly inspectable on-chain cargo summary. Keep detailed or
+    /// identifying cargo information off chain and reference it by ID.
     pub cargo_description: CargoDescriptor,
+    /// Publicly inspectable ledger timestamp of metadata creation. Persists
+    /// in ledger history even if local application data is later deleted.
     pub created_at: u64,
+    /// Publicly inspectable ledger timestamp for the estimated delivery.
+    /// Persists in ledger history even if local application data is later
+    /// deleted.
     pub estimated_delivery: u64,
 }
 
@@ -937,7 +1149,8 @@ mod test {
         DeliveryCreatedEvent, DeliveryDisputedEvent, DeliveryId, DeliveryMetadata, DeliveryRecord,
         DeliveryStatus, DriverAssignedEvent, DriverProfile, DriverStatus, EscrowFundedEvent,
         EscrowRecord, EscrowRefundedEvent, EscrowReleasedEvent, EscrowState, FaniLabError,
-        ProtocolConfig, StorageKey, UserProfile,
+        ProtocolConfig, ReputationAwardedEvent, ReputationDecreasedEvent,
+        ReputationIncreasedEvent, StorageKey, UserProfile,
     };
     use soroban_sdk::{contract, testutils::Address as _, Address, Env, String, Symbol};
 
@@ -1190,6 +1403,77 @@ mod test {
     }
 
     #[test]
+    fn reputation_increased_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationIncreasedEvent {
+            driver: driver.clone(),
+            delivery_id: 11,
+            points: 10,
+            applied_delta: 4,
+            previous_score: 96,
+            new_score: 100,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.delivery_id, 11);
+        assert_eq!(event.points, 10);
+        assert_eq!(event.applied_delta, 4);
+        assert_eq!(event.previous_score, 96);
+        assert_eq!(event.new_score, 100);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
+    }
+
+    #[test]
+    fn reputation_decreased_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationDecreasedEvent {
+            driver: driver.clone(),
+            points: 25,
+            applied_delta: -3,
+            previous_score: 3,
+            new_score: 0,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.points, 25);
+        assert_eq!(event.applied_delta, -3);
+        assert_eq!(event.previous_score, 3);
+        assert_eq!(event.new_score, 0);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
+    }
+
+    #[test]
+    fn reputation_awarded_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationAwardedEvent {
+            driver: driver.clone(),
+            points: 50,
+            applied_delta: 0,
+            previous_score: 100,
+            new_score: 100,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.points, 50);
+        assert_eq!(event.applied_delta, 0);
+        assert_eq!(event.previous_score, 100);
+        assert_eq!(event.new_score, 100);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
+    }
+
+    #[test]
     fn test_cargo_descriptor() {
         let _env = Env::default();
         let desc = CargoDescriptor {
@@ -1411,11 +1695,15 @@ mod test {
             FLEET_REACTIVATED => fleet_reactivated,
             FLEET_OWNER_REASSIGNED => fleet_owner_reassigned,
             FLEET_TREASURY_FORCE_UPDATED => fleet_treasury_force_updated,
+            FLEET_OWNER_REASSIGNMENT_CANCELLED => fleet_owner_reassignment_cancelled,
+            DRIVER_INVITE_EXPIRED => driver_invite_expired,
+            DRIVER_INVITE_REINVITED => driver_invite_reinvited,
             DISPUTE_RAISED => dispute_raised,
             EVIDENCE_ADDED => evidence_added,
             DISPUTE_RESOLVED_REFUND => dispute_resolved_refund,
             DISPUTE_RESOLVED_SPLIT => dispute_resolved_split,
             DISPUTE_RESOLVED_PAYOUT => dispute_resolved_payout,
+            RESOLUTION_APPROVAL_REQUESTED => resolution_approval_requested,
             DRIVER_REGISTERED => driver_registered,
             DRIVER_SUSPENDED => driver_suspended,
             DRIVER_REINSTATED => driver_reinstated,

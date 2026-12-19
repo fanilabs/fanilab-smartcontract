@@ -125,6 +125,19 @@ If funds stuck due to edge case:
 - Requires thorough off-chain verification
 - All operations logged on-chain
 
+#### Emergency Treasury Recovery (`admin_force_update_treasury`)
+
+`admin_force_update_treasury` updates the fleet treasury address stored in `fleet_management_contract`. This is **not** an immediate redirect of active driver payouts:
+
+- **Future escrows**: New escrows created after the update snapshot the new treasury address into their `EscrowPayoutAddress` field, so their payouts go to the updated treasury.
+- **Existing escrows**: Escrows that already recorded an `EscrowPayoutAddress` at creation time keep that snapshot. `payout_driver` honors the stored snapshot, so an emergency fleet treasury update does **not** change the payout destination of an already-created escrow.
+
+**Operator guidance for identifying existing snapshotted payouts:**
+1. Enumerate the escrows you are concerned about (e.g. by escrow ID) and inspect each escrow's stored `EscrowPayoutAddress` value.
+2. Treat any escrow whose `EscrowPayoutAddress` differs from the newly configured fleet treasury as still paying out to the old destination.
+3. For those escrows, recovery requires an explicit per-escrow action (such as admin-triggered release/refund or dispute resolution) rather than relying on the fleet treasury update alone.
+4. Verify the resulting payout destination on-chain before and after any recovery action, and record the transaction hashes in the governance log.
+
 ## Decentralization Roadmap
 
 ### Phase 1 (Current)

@@ -165,8 +165,11 @@ export class EscrowClient {
   /**
    * Set volume thresholds and fee discounts for high-volume senders (admin only)
    *
-   * Volume thresholds are wide on-chain counters, so they are encoded as
-   * `i128` (not `u32`) to preserve large values without rounding.
+   * Each `volumeThreshold` is a **completed-settlement count**, not a token
+   * amount or a value: it is compared against the sender's `SenderVolume`
+   * counter (see {@link EscrowClient.getSenderVolume}). Thresholds are wide
+   * on-chain counters, so they are encoded as `i128` (not `u32`) to preserve
+   * large values without rounding.
    */
   async setVolumeTiers(
     params: EscrowTypes.SetVolumeTiersParams,
@@ -184,6 +187,8 @@ export class EscrowClient {
   /**
    * Get configured sender volume thresholds and discounts
    *
+   * `volumeThreshold` values are completed-settlement counts (the same units
+   * as {@link EscrowClient.getSenderVolume}), not token amounts or value.
    * Thresholds are returned as `bigint` so wide on-chain counters are not
    * rounded through `Number`.
    */
@@ -198,7 +203,36 @@ export class EscrowClient {
   /**
    * Get a sender's accumulated volume
    *
-   * Returned as `bigint` to preserve wide on-chain counters without rounding.
+   * The returned value is a **count of completed settlements** for `sender`,
+   * not a token amount and not a monetary value. On-chain `SenderVolume` is a
+   * `u32` incremented by one on each successful settlement; it is surfaced
+   * here as `bigint` to preserve wide on-chain counters without rounding.
+   *
+   * Settlement paths that increment the counter:
+   * - `release_escrow` (normal release to driver)
+   * - `release_holdback_escrow` and `release_expired_holdback` (holdback release)
+   * - `resolve_dispute` when resolving in favour of the driver
+   * - `resolve_dispute_split` (split settlement)
+   *
+   * Refunds and dispute resolutions that return funds to the sender do not
+   * increment the counter.
+   *
+   * The counter is compared against the thresholds configured via
+   * {@link EscrowClient.setVolumeTiers}: once the count reaches a threshold,
+   * the corresponding fee discount applies to subsequent settlements. For
+   * example, with a tier at `volumeThreshold: 10n` and `discountBps: 100`, a
+   * sender with 9 completed settlements pays the full platform fee on their
+   * 10th settlement (the counter becomes 10 after it), and the discount
+   * applies from the 11th settlement onward.
+   *
+   * Note the distinction from escrow amount: `amount` on an escrow is the
+   * token/value amount being escrowed, while sender volume is a transaction
+   * count. A single large escrow increments the counter by exactly one.
+   *
+   * Payout asset preference is not snapshotted here: the settlement contract
+   * resolves the driver's preferred payout asset at settlement time via
+   * `get_driver_preference`, so a preference change affects already-funded
+   * escrows as well.
    */
   async getSenderVolume(sender: string, options?: ContractInvokeOptions): Promise<bigint> {
     return BigInt(String(await this.invoker.call('get_sender_volume', [address(sender)], options)));
@@ -206,6 +240,16 @@ export class EscrowClient {
 
   /**
    * Create a new escrow for a delivery
+   *
+   * `amount` is the token/value amount being escrowed; it is unrelated to the
+   * sender's volume counter, which counts completed settlements. Creating an
+   * escrow does not increment sender volume.
+   *
+   * The driver's payout asset preference is not snapshotted here: the
+   * settlement contract resolves it at settlement time via
+   * `get_driver_preference`, so a preference change made after funding
+   * affects this escrow. Fleet treasury routing, by contrast, is snapshotted
+   * at funding time.
    */
   async createEscrow(params: EscrowTypes.CreateEscrowParams, options?: ContractInvokeOptions): Promise<bigint> {
     const fleetId = optionalField(params.fleetId, 'fleetId', (v) => typeof v === 'bigint' || typeof v === 'number' || typeof v === 'string');
@@ -237,6 +281,12 @@ export class EscrowClient {
 
   /**
    * Release funds to driver for a completed delivery
+   *
+   * This is a successful settlement path: it increments the sender's volume
+   * counter (see {@link EscrowClient.getSenderVolume}) by one. The payout
+   * asset is resolved at settlement time by the settlement contract via
+   * `get_driver_preference`, not snapshotted when the escrow was funded, so a
+   * preference change made after funding still affects this payout.
    */
   async releaseEscrow(
     params: EscrowTypes.ReleaseEscrowParams,
@@ -247,6 +297,9 @@ export class EscrowClient {
 
   /**
    * Refund escrowed funds to sender
+   *
+   * A refund is not a completed settlement, so it does not increment the
+   * sender's volume counter.
    */
   async refundEscrow(
     params: EscrowTypes.RefundEscrowParams,
@@ -267,6 +320,11 @@ export class EscrowClient {
 
   /**
    * Resolve a dispute by releasing to driver or refunding sender
+   *
+   * When `releaseToDriver` is true this is a successful settlement path and
+   * increments the sender's volume counter by one; when it is false the funds
+   * are refunded and the counter is unchanged. Payout asset preference is
+   * resolved at settlement time.
    */
   async resolveDispute(
     params: EscrowTypes.ResolveDisputeParams,
@@ -277,6 +335,9 @@ export class EscrowClient {
 
   /**
    * Resolve a dispute by splitting funds between sender and driver
+   *
+   * A successful settlement path: increments the sender's volume counter by
+   * one. Payout asset preference is resolved at settlement time.
    */
   async resolveDisputeSplit(
     params: EscrowTypes.ResolveDisputeSplitParams,
@@ -287,6 +348,9 @@ export class EscrowClient {
 
   /**
    * Release escrow funds that are on holdback
+   *
+   * A successful settlement path: increments the sender's volume counter by
+   * one. Payout asset preference is resolved at settlement time.
    */
   async releaseHoldbackEscrow(
     params: EscrowTypes.ReleaseHoldbackEscrowParams,
@@ -302,6 +366,9 @@ export class EscrowClient {
    * This is the driver-protection fallback introduced in Issue #192 — without
    * it a recipient who never calls `releaseHoldbackEscrow` could strand the
    * driver's funds in `Holdback` indefinitely.
+   *
+   * A successful settlement path: increments the sender's volume counter by
+   * one. Payout asset preference is resolved at settlement time.
    */
   async releaseExpiredHoldback(
     params: EscrowTypes.ReleaseExpiredHoldbackParams,

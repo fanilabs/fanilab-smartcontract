@@ -58,7 +58,11 @@ This document outlines the available translations of FaniLab documentation.
 - [DEPLOYMENT.md](ar/DEPLOYMENT.md) - النشر
 - [API.md](ar/API.md) - مرجع واجهة برمجة عقود FaniLab الذكية
 - [sdk/typescript/README.md](ar/sdk/typescript/README.md) - حزمة تطوير FaniLab لِـ TypeScript
-- Contributions welcome for additional translations (README.md and CONTRIBUTING.md not yet translated into Arabic)
+- [GOVERNANCE.md](ar/GOVERNANCE.md) - الحوكمة
+- [MIGRATION_GUIDE.md](ar/MIGRATION_GUIDE.md) - دليل الترحيل
+- [MONITORING.md](ar/MONITORING.md) - المراقبة
+- [PERFORMANCE.md](ar/PERFORMANCE.md) - الأداء
+- Contributions welcome for additional translations
 
 ## Directory Structure
 
@@ -107,6 +111,10 @@ docs/
 │   ├── ERROR_CODES.md    # Arabic translation
 │   ├── DEPLOYMENT.md     # Arabic translation
 │   ├── API.md            # Arabic translation
+│   ├── GOVERNANCE.md     # Arabic translation
+│   ├── MIGRATION_GUIDE.md # Arabic translation
+│   ├── MONITORING.md     # Arabic translation
+│   ├── PERFORMANCE.md    # Arabic translation
 │   └── sdk/
 │       └── typescript/
 │           └── README.md  # Arabic translation of sdk/typescript/README.md
@@ -158,7 +166,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
 | Simplified Chinese (zh-Hans) | ❌ | ❌ | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY) | In Progress |
 | Spanish  | ✅     | ✅           | ✅         | Complete |
-| Arabic   | ✅     | ✅           | ✅ (ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
+| Arabic   | ✅     | ✅           | ✅ (GOVERNANCE, MIGRATION_GUIDE, MONITORING, PERFORMANCE, ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
 ## Language Selection

@@ -591,6 +591,11 @@ enum DataKey {
     HoldbackWindow,
 }
 
+/// Bounded-page index layout: each owner/kind pair stores its delivery IDs in
+/// fixed-size pages of `INDEX_PAGE` entries under `EscrowIndex(owner, kind,
+/// page)`, with the total count kept in `EscrowIndexLen(owner, kind)`. Reads
+/// walk only the pages covering the requested offset/limit window instead of
+/// loading the whole index vector.
 const INDEX_PAGE: u32 = 64;
 #[rustfmt::skip]
 fn index_push(env: &Env, owner: &Address, kind: u32, id: u64) {

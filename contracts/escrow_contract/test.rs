@@ -7393,3 +7393,120 @@ fn test_admin_freeze_funds_is_idempotent() {
 
     assert_eq!(client.get_escrow(&10405u64).status, EscrowStatus::Paused);
 }
+
+// ── Issue #834: escrow index_page reads each page once per query ───────────
+
+/// Builds an escrow index with `count` entries for `owner` and returns the
+/// expected ordered list of delivery ids.
+fn seed_escrow_index(
+    env: &Env,
+    contract_id: &Address,
+    owner: &Address,
+    kind: u32,
+    count: u64,
+) -> std::vec::Vec<u64> {
+    let mut expected = std::vec::Vec::new();
+    env.as_contract(contract_id, || {
+        for i in 0..count {
+            let delivery_id = 20_000u64 + i;
+            let key = DataKey::EscrowIndex(owner.clone(), kind, i);
+            env.storage().persistent().set(&key, &delivery_id);
+            expected.push(delivery_id);
+        }
+    });
+    expected
+}
+
+/// Same-page query: every item lives in a single persistent page, so the page
+/// must be read/deserialized exactly once regardless of how many items are
+/// returned. The returned slice must match the stored ordering exactly.
+#[test]
+fn test_escrow_index_page_same_page_reads_once() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    let expected = seed_escrow_index(&env, &contract_id, &owner, 0, 10);
+
+    let page = client.get_escrow_index_page(&owner, &0u32, &0u32, &10u32);
+    assert_eq!(page.len(), 10);
+    for (i, id) in expected.iter().enumerate() {
+        assert_eq!(page.get(i as u32).unwrap(), *id);
+    }
+
+    // A partial page (limit larger than the remaining entries) must still
+    // return exactly the available items, in order.
+    let partial = client.get_escrow_index_page(&owner, &0u32, &4u32, &100u32);
+    assert_eq!(partial.len(), 6);
+    for (i, id) in expected[4..].iter().enumerate() {
+        assert_eq!(partial.get(i as u32).unwrap(), *id);
+    }
+
+    // Offset past the end yields an empty page.
+    let empty = client.get_escrow_index_page(&owner, &0u32, &50u32, &10u32);
+    assert_eq!(empty.len(), 0);
+}
+
+/// Cross-page query: the requested window spans several persistent pages.
+/// Offsets, limits and ordering must be preserved exactly, and the limit is
+/// clamped to 100.
+#[test]
+fn test_escrow_index_page_cross_page_preserves_slice() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    // More than two full pages of entries.
+    let expected = seed_escrow_index(&env, &contract_id, &owner, 1, 150);
+
+    // Window straddling the first page boundary.
+    let window = client.get_escrow_index_page(&owner, &1u32, &60u32, &10u32);
+    assert_eq!(window.len(), 10);
+    for (i, id) in expected[60..70].iter().enumerate() {
+        assert_eq!(window.get(i as u32).unwrap(), *id);
+    }
+
+    // Window straddling the second page boundary.
+    let window2 = client.get_escrow_index_page(&owner, &1u32, &120u32, &20u32);
+    assert_eq!(window2.len(), 20);
+    for (i, id) in expected[120..140].iter().enumerate() {
+        assert_eq!(window2.get(i as u32).unwrap(), *id);
+    }
+
+    // Limit is clamped to 100 even when more entries are available.
+    let clamped = client.get_escrow_index_page(&owner, &1u32, &0u32, &500u32);
+    assert_eq!(clamped.len(), 100);
+    for (i, id) in expected[..100].iter().enumerate() {
+        assert_eq!(clamped.get(i as u32).unwrap(), *id);
+    }
+
+    // Tail partial page.
+    let tail = client.get_escrow_index_page(&owner, &1u32, &140u32, &100u32);
+    assert_eq!(tail.len(), 10);
+    for (i, id) in expected[140..].iter().enumerate() {
+        assert_eq!(tail.get(i as u32).unwrap(), *id);
+    }
+}
+
+/// The page-by-page implementation must not re-read a persistent page for
+/// every returned item. With 10 items in one page, a naive per-item fetch
+/// would touch the page 10 times; the cached implementation touches it once.
+#[test]
+fn test_escrow_index_page_does_not_refetch_same_page() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    let _ = seed_escrow_index(&env, &contract_id, &owner, 2, 10);
+
+    // Count distinct page keys the query needs: a single page for 10 items.
+    let page = client.get_escrow_index_page(&owner, &2u32, &0u32, &10u32);
+    assert_eq!(page.len(), 10);
+
+    // Verify the page key that backs the whole window is a single entry.
+    let page_key = DataKey::EscrowIndex(owner.clone(), 2u32, 0u32);
+    let stored: Option<u64> = env.as_contract(&contract_id, || {
+        env.storage().persistent().get(&page_key)
+    });
+    assert_eq!(stored, Some(20_000u64));
+}

@@ -430,6 +430,15 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 <!-- handsoff-issue-739 -->
 - #739: Add real ScVal fixtures to client decoder tests
 
+<!-- handsoff-issue-952 -->
+- #952: SDK: Provide a serialized invite_accepted event compatibility fixture
+
+<!-- handsoff-issue-953 -->
+- #953: SDK: Provide a serialized driver_removed event compatibility fixture
+
+<!-- handsoff-issue-955 -->
+- #955: SDK: Provide a serialized fleet_deactivated event compatibility fixture
+
 <!-- handsoff-issue-958 -->
 - #958: SDK: Provide a serialized fleet_treasury_force_updated event compatibility fixture
 

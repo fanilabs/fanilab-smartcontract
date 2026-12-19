@@ -30,6 +30,19 @@ Comprehensive monitoring ensures system health and early issue detection.
 
 ## Monitoring Tools
 
+### Contract Inspection Commands
+
+The repository ships read-only shell commands under `scripts/inspection/` for
+operators who need to inspect on-chain contract state from a terminal without
+hand-building a contract invocation. Each command takes the network and the
+deployed contract address, invokes a view function, and prints its result; none
+of them sign a transaction or mutate state.
+
+```bash
+# Whether delivery_contract currently requires KYC-verified drivers (Issue #976)
+./scripts/inspection/delivery-get-require-kyc.sh <network> <delivery-contract-address>
+```
+
 ### Stellar Horizon API
 Monitor transactions and contract events:
 ```bash

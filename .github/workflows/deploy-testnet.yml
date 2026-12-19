@@ -89,7 +89,7 @@ jobs:
         cargo install --locked stellar-cli --features opt
 
     - name: Download WASM Artifacts
-      uses: actions/download-artifact@v5
+      uses: actions/download-artifact@v8
       with:
         name: wasm-artifacts
         path: release_artifacts

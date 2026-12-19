@@ -20,6 +20,13 @@ This document outlines the available translations of FaniLab documentation.
 - [README.md](sw/README.md) - Kiswahili
 - Contributions welcome for additional translations
 
+### Simplified Chinese (zh-Hans)
+- [TESTING.md](zh-Hans/TESTING.md) - 简体中文
+- [MONITORING.md](zh-Hans/MONITORING.md) - 简体中文
+- [PERFORMANCE.md](zh-Hans/PERFORMANCE.md) - 简体中文
+- [SDK_DEPENDENCY_POLICY.md](zh-Hans/SDK_DEPENDENCY_POLICY.md) - 简体中文
+- Contributions welcome for additional translations
+
 ### Spanish (es)
 - [README.md](es/README.md) - Español
 - [CONTRIBUTING.md](es/CONTRIBUTING.md) - Español
@@ -90,15 +97,20 @@ docs/
 │   └── sdk/
 │       └── typescript/
 │           └── README.md # Spanish translation
-└── ar/
-    ├── README.md         # Arabic translation
-    ├── CONTRIBUTING.md   # Arabic translation
-    ├── ERROR_CODES.md    # Arabic translation
-    ├── DEPLOYMENT.md     # Arabic translation
-    ├── API.md            # Arabic translation
-    └── sdk/
-        └── typescript/
-            └── README.md  # Arabic translation of sdk/typescript/README.md
+├── ar/
+│   ├── README.md         # Arabic translation
+│   ├── CONTRIBUTING.md   # Arabic translation
+│   ├── ERROR_CODES.md    # Arabic translation
+│   ├── DEPLOYMENT.md     # Arabic translation
+│   ├── API.md            # Arabic translation
+│   └── sdk/
+│       └── typescript/
+│           └── README.md  # Arabic translation of sdk/typescript/README.md
+└── zh-Hans/
+    ├── TESTING.md        # Simplified Chinese translation
+    ├── MONITORING.md     # Simplified Chinese translation
+    ├── PERFORMANCE.md    # Simplified Chinese translation
+    └── SDK_DEPENDENCY_POLICY.md # Simplified Chinese translation
 ```
 
 ## Contributing Translations
@@ -134,6 +146,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
+| Simplified Chinese (zh-Hans) | ❌ | ❌    | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY) | In Progress |
 | Spanish  | ✅     | ✅           | ✅         | Complete |
 | Arabic   | ✅     | ✅           | ✅ (ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
@@ -148,6 +161,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **Arabic**: [اقرأ بالعربية](ar/README.md)
 - **Spanish**: [Leer en Español](es/README.md)
 - **Spanish (translation guide)**: [Leer la guía de traducciones en Español](es/TRANSLATIONS.md)
+- **Simplified Chinese**: [阅读简体中文文档](zh-Hans/TESTING.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations
@@ -175,6 +189,6 @@ If you notice issues with any translation:
 
 ---
 
-**Last Updated**: July 2026
+**Last Updated**: December 2026
 
 We appreciate all contributions to making FaniLab documentation accessible to our global community!

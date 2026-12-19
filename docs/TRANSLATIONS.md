@@ -21,6 +21,10 @@ This document outlines the available translations of FaniLab documentation.
 - Contributions welcome for additional translations
 
 ### Spanish (es)
+- [README.md](es/README.md) - Español
+- [CONTRIBUTING.md](es/CONTRIBUTING.md) - Español
+- [API.md](es/API.md) - Español
+- [sdk/typescript/README.md](es/sdk/typescript/README.md) - Español
 - [MONITORING.md](es/MONITORING.md) - Monitoreo y Observabilidad
 - [PERFORMANCE.md](es/PERFORMANCE.md) - Guía de Optimización del Rendimiento
 - [SDK_DEPENDENCY_POLICY.md](es/SDK_DEPENDENCY_POLICY.md) - Política de Dependencias del SDK de TypeScript
@@ -42,10 +46,16 @@ docs/
 ├── sw/
 │   └── README.md         # Swahili translation
 └── es/
-    ├── MONITORING.md              # Spanish translation
-    ├── PERFORMANCE.md             # Spanish translation
-    ├── SDK_DEPENDENCY_POLICY.md   # Spanish translation
-    └── TESTING.md                 # Spanish translation
+    ├── README.md         # Spanish translation
+    ├── CONTRIBUTING.md   # Spanish translation
+    ├── API.md            # Spanish translation
+    ├── MONITORING.md     # Spanish translation
+    ├── PERFORMANCE.md    # Spanish translation
+    ├── SDK_DEPENDENCY_POLICY.md # Spanish translation
+    ├── TESTING.md        # Spanish translation
+    └── sdk/
+        └── typescript/
+            └── README.md # Spanish translation
 ```
 
 ## Contributing Translations
@@ -81,7 +91,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
-| Spanish  | ❌     | ❌           | ✅         | In Progress |
+| Spanish  | ✅     | ✅           | ✅         | Complete |
 | Arabic   | ❌     | ❌           | ❌         | Needed |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
 
@@ -92,7 +102,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **French**: [Lire en Français](fr/README.md)
 - **Portuguese**: [Ler em Português](pt/README.md)
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
-- **Spanish**: [Leer en Español](es/MONITORING.md)
+- **Spanish**: [Leer en Español](es/README.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations
@@ -102,9 +112,9 @@ All translation files use UTF-8 encoding to support special characters and diacr
 
 ### Terminology
 Technical terms are generally preserved in English where they are widely recognized:
-- "Smart Contract" / "Contrat Intelligent" / "Contrato Inteligente" / "Mkataba Akili"
-- "Escrow" / "Depot en Caution" / "Depósito em Caução" / "Uhifadhi"
-- "Blockchain" / "Blockchain" / "Blockchain" / "Blockchain"
+- "Smart Contract" / "Contrat Intelligent" / "Contrato Inteligente" / "Mkataba Akili" / "Contrato Inteligente"
+- "Escrow" / "Depot en Caution" / "Depósito em Caução" / "Uhifadhi" / "Depósito en Garantía"
+- "Blockchain" / "Blockchain" / "Blockchain" / "Blockchain" / "Blockchain"
 
 ### Community Review
 Translations are reviewed by native speakers when possible to ensure quality and accuracy.

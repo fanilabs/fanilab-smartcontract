@@ -272,3 +272,88 @@ secret is only ever passed via stdin to `stellar keys add`; it is never written
 to the workspace, echoed to logs, or included in uploaded artifacts. When
 archiving deployment records, verify that the archived files contain only
 contract IDs and deployment evidence, not secrets or keys.
+
+## Testnet reset recovery for stored contract IDs
+
+Stellar resets the public testnet periodically (typically quarterly), wiping
+all ledger state, accounts, uploaded WASM hashes, and deployed contract
+instances. After a reset, every contract address recorded in
+`contract-ids-testnet.json` and every completed stage recorded in
+`init-receipt-testnet.json` refers to state that no longer exists on-chain.
+
+### Detecting a stale testnet deployment
+
+You have hit a testnet reset (or stale contract ID manifest) if any of the
+following occur:
+
+- `stellar contract invoke` or SDK calls fail with `Contract not found`,
+  `MissingValue`, or an expired/non-existent instance ledger entry.
+- The `deployer_address` recorded in `contract-ids-testnet.json` returns 404
+  on Horizon/Soroban RPC because the account was wiped during the reset.
+- `scripts/initialize-all-contracts.sh testnet` reports stages as already
+  confirmed from a pre-reset `init-receipt-testnet.json` even though the
+  contracts are absent on the fresh ledger.
+
+### Step-by-step recovery procedure
+
+1. **Archive the previous manifest (optional audit trail):**
+   Back up `contract-ids-testnet.json` and any existing `init-receipt-testnet.json`
+   if you need to preserve historical testnet deployment IDs for incident or QA
+   traceability.
+
+2. **Clear stale local initialization receipts:**
+   Because `scripts/initialize-all-contracts.sh` skips confirmed stages by
+   default (`RESUME_INIT=true`), remove the stale receipt before re-initializing
+   so every contract is initialized on the new ledger:
+
+   ```bash
+   rm -f init-receipt-testnet.json
+   ```
+
+   Alternatively, force a full re-run without deleting the file by setting
+   `RESUME_INIT=false`.
+
+3. **Re-fund the deployer account on the fresh testnet:**
+   Verify the configured `deployer` identity (or `DEPLOYER_IDENTITY`) and fund
+   it via Friendbot:
+
+   ```bash
+   stellar keys fund "${DEPLOYER_IDENTITY:-deployer}" --network testnet
+   ```
+
+4. **Re-deploy all contracts and regenerate `contract-ids-testnet.json`:**
+   Run the full deployment script to compile (`wasm32v1-none`) or deploy
+   prebuilt WASM artifacts and overwrite `contract-ids-testnet.json` with fresh
+   contract IDs, `deployed_at` timestamp, and `artifacts.*.wasm_sha256` digests:
+
+   ```bash
+   ./scripts/deploy-all-contracts.sh testnet
+   ```
+
+   To supply an external configuration file or prebuilt WASM directory:
+
+   ```bash
+   ./scripts/deploy-all-contracts.sh testnet --config /path/to/testnet.env --wasm-dir ./target/wasm32v1-none/release
+   ```
+
+5. **Re-initialize and cross-wire all contracts:**
+   Run the initialization script against the regenerated `contract-ids-testnet.json`:
+
+   ```bash
+   RESUME_INIT=false ./scripts/initialize-all-contracts.sh testnet
+   ```
+
+   If `ADMIN_ADDRESS` is a multisig account distinct from the local signing
+   identity, pass `ALLOW_MULTISIGNER_ADMIN=true` as documented in
+   `scripts/initialize-all-contracts.sh`.
+
+6. **Update downstream consumers and commit the refreshed manifest:**
+   - Verify `contract-ids-testnet.json` lists valid IDs for all five contracts
+     (`escrow_contract`, `delivery_contract`, `fleet_management_contract`,
+     `dispute_resolution_contract`, and `identity_reputation_contract`) along
+     with non-empty `source_revision` and `wasm_sha256` entries.
+   - Update any backend services, frontend `.env` files, or TypeScript SDK
+     configurations that cache the old contract IDs.
+   - Commit the updated `contract-ids-testnet.json` (never commit `.env` or
+     signing keys) and archive the new deployment receipt per the retention
+     policy above.

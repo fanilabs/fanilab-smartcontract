@@ -44,6 +44,9 @@ of them sign a transaction or mutate state.
 
 # The escrow_contract address delivery_contract is wired to (Issue #977)
 ./scripts/inspection/delivery-get-escrow-contract.sh <network> <delivery-contract-address>
+
+# Whether an address holds an admin role in dispute_resolution_contract (Issue #978)
+./scripts/inspection/dispute-resolution-is-admin.sh <network> <dispute-contract-address> <admin-address>
 ```
 
 ### Stellar Horizon API

@@ -47,6 +47,9 @@ of them sign a transaction or mutate state.
 
 # Whether an address holds an admin role in dispute_resolution_contract (Issue #978)
 ./scripts/inspection/dispute-resolution-is-admin.sh <network> <dispute-contract-address> <admin-address>
+
+# The timelocked delivery-contract change pending in dispute_resolution_contract (Issue #981)
+./scripts/inspection/dispute-resolution-get-pending-delivery-contract.sh <network> <dispute-contract-address>
 ```
 
 ### Stellar Horizon API

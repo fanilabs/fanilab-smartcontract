@@ -21,6 +21,10 @@ This document outlines the available translations of FaniLab documentation.
 - Contributions welcome for additional translations
 
 ### Simplified Chinese (zh-Hans)
+- [UPGRADE_GUIDE.md](zh-Hans/UPGRADE_GUIDE.md) - 简体中文
+- [smart-contract-architecture.md](zh-Hans/architecture/smart-contract-architecture.md) - 简体中文
+- [event-system.md](zh-Hans/architecture/event-system.md) - 简体中文
+- [escrow-design.md](zh-Hans/contract-design/escrow-design.md) - 简体中文
 - [TESTING.md](zh-Hans/TESTING.md) - 简体中文
 - [MONITORING.md](zh-Hans/MONITORING.md) - 简体中文
 - [PERFORMANCE.md](zh-Hans/PERFORMANCE.md) - 简体中文
@@ -110,7 +114,13 @@ docs/
     ├── TESTING.md        # Simplified Chinese translation
     ├── MONITORING.md     # Simplified Chinese translation
     ├── PERFORMANCE.md    # Simplified Chinese translation
-    └── SDK_DEPENDENCY_POLICY.md # Simplified Chinese translation
+    ├── SDK_DEPENDENCY_POLICY.md # Simplified Chinese translation
+    ├── UPGRADE_GUIDE.md                       # Simplified Chinese translation
+    ├── architecture/
+    │   ├── smart-contract-architecture.md    # Simplified Chinese translation
+    │   └── event-system.md                   # Simplified Chinese translation
+    └── contract-design/
+        └── escrow-design.md                   # Simplified Chinese translation
 ```
 
 ## Contributing Translations
@@ -146,7 +156,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
-| Simplified Chinese (zh-Hans) | ❌ | ❌    | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY) | In Progress |
+| Simplified Chinese (zh-Hans) | ❌ | ❌ | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY) | In Progress |
 | Spanish  | ✅     | ✅           | ✅         | Complete |
 | Arabic   | ✅     | ✅           | ✅ (ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
@@ -162,6 +172,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **Spanish**: [Leer en Español](es/README.md)
 - **Spanish (translation guide)**: [Leer la guía de traducciones en Español](es/TRANSLATIONS.md)
 - **Simplified Chinese**: [阅读简体中文文档](zh-Hans/TESTING.md)
+- **Simplified Chinese (upgrade guide)**: [以简体中文阅读](zh-Hans/UPGRADE_GUIDE.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

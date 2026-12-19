@@ -33,6 +33,10 @@ pub enum FaniLabError {
     LimitExceeded = 12,
     /// A requested timelocked operation was attempted before its delay elapsed.
     TimelockNotElapsed = 13,
+    /// A contract-pointer change was confirmed but no proposal is pending.
+    NoPendingContractChange = 14,
+    /// A timelocked contract-pointer change was confirmed before its delay elapsed.
+    ContractChangeTimelockNotElapsed = 15,
 }
 
 // Event topic constants for on-chain event tracking

@@ -98,12 +98,28 @@ fn index_page(env: &Env, owner: Address, kind: u32, offset: u32, limit: u32) -> 
     let len: u32 = env.storage().persistent()
         .get(&DataKey::DeliveryIndexLen(owner.clone(), kind)).unwrap_or(0);
     let mut out = soroban_sdk::Vec::new(env);
+    let start = offset.min(len);
     let end = len.min(offset.saturating_add(limit.min(100)));
-    for i in offset.min(len)..end {
+    if start >= end {
+        return out;
+    }
+    // Iterate page-by-page so each persistent page is read/deserialized at
+    // most once per query, regardless of how many items are returned from it.
+    let mut page_index = start / INDEX_PAGE;
+    let last_page_index = (end - 1) / INDEX_PAGE;
+    while page_index <= last_page_index {
         let page: soroban_sdk::Vec<DeliveryId> = env.storage().persistent()
-            .get(&DataKey::DeliveryIndex(owner.clone(), kind, i / INDEX_PAGE))
+            .get(&DataKey::DeliveryIndex(owner.clone(), kind, page_index))
             .unwrap_or_else(|| soroban_sdk::Vec::new(env));
-        if let Some(id) = page.get(i % INDEX_PAGE) { out.push_back(id); }
+        let page_start = page_index * INDEX_PAGE;
+        let from = if start > page_start { start - page_start } else { 0 };
+        let to = (end - page_start).min(page.len());
+        let mut j = from;
+        while j < to {
+            if let Some(id) = page.get(j) { out.push_back(id); }
+            j += 1;
+        }
+        page_index += 1;
     }
     out
 }
@@ -1377,3 +1393,78 @@ impl DeliveryContract {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod index_page_tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+
+    fn setup(env: &Env) -> (Address, Address) {
+        let admin = Address::generate(env);
+        let escrow = Address::generate(env);
+        let contract_id = env.register(DeliveryContract, ());
+        let client = DeliveryContractClient::new(env, &contract_id);
+        client.init(&admin, &escrow);
+        (admin, contract_id)
+    }
+
+    fn push_ids(env: &Env, owner: &Address, kind: u32, count: u32) {
+        for i in 1..=count {
+            index_push(env, owner, kind, DeliveryId::from(i as u64));
+        }
+    }
+
+    #[test]
+    fn same_page_query_reads_page_once() {
+        let env = Env::default();
+        let (_, contract_id) = setup(&env);
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            push_ids(&env, &owner, 0, 10);
+            let result = index_page(&env, owner.clone(), 0, 0, 10);
+            assert_eq!(result.len(), 10);
+            for i in 0..10u32 {
+                assert_eq!(result.get(i), Some(DeliveryId::from((i + 1) as u64)));
+            }
+        });
+    }
+
+    #[test]
+    fn cross_page_query_preserves_order_and_partial_page() {
+        let env = Env::default();
+        let (_, contract_id) = setup(&env);
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            push_ids(&env, &owner, 0, 150);
+            // Offset inside first page, limit spanning into third page.
+            let result = index_page(&env, owner.clone(), 0, 60, 100);
+            assert_eq!(result.len(), 90);
+            for i in 0..90u32 {
+                assert_eq!(result.get(i), Some(DeliveryId::from((61 + i) as u64)));
+            }
+            // Offset beyond length yields empty.
+            let empty = index_page(&env, owner.clone(), 0, 200, 10);
+            assert_eq!(empty.len(), 0);
+        });
+    }
+
+    #[test]
+    fn page_boundary_queries_match_item_by_item() {
+        let env = Env::default();
+        let (_, contract_id) = setup(&env);
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            push_ids(&env, &owner, 1, 130);
+            // Exactly one full page starting at a page boundary.
+            let page_two = index_page(&env, owner.clone(), 1, 64, 64);
+            assert_eq!(page_two.len(), 64);
+            assert_eq!(page_two.get(0), Some(DeliveryId::from(65u64)));
+            assert_eq!(page_two.get(63), Some(DeliveryId::from(128u64)));
+            // Partial tail page.
+            let tail = index_page(&env, owner.clone(), 1, 128, 64);
+            assert_eq!(tail.len(), 2);
+            assert_eq!(tail.get(0), Some(DeliveryId::from(129u64)));
+            assert_eq!(tail.get(1), Some(DeliveryId::from(130u64)));
+        });
+    }
+}

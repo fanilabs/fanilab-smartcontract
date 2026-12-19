@@ -499,7 +499,10 @@ impl IdentityReputationContract {
             points = points.saturating_add(config.fragile_points);
         }
 
-        profile.reputation_score = reputation_up(profile.reputation_score, points);
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_up(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
         profile.deliveries_completed += 1;
 
         env.storage().persistent().set(&key, &profile);
@@ -509,12 +512,19 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_increased(&env),),
             ReputationIncreasedEvent {
                 driver,
                 delivery_id,
                 points,
+                applied_delta,
+                previous_score,
+                new_score,
             },
         );
     }
@@ -544,7 +554,10 @@ impl IdentityReputationContract {
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::ProviderNotFound));
 
-        profile.reputation_score = reputation_down(profile.reputation_score, points);
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_down(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
 
         env.storage().persistent().set(&key, &profile);
         env.storage().persistent().extend_ttl(
@@ -553,9 +566,19 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_decreased(&env),),
-            ReputationDecreasedEvent { driver, points },
+            ReputationDecreasedEvent {
+                driver,
+                points,
+                applied_delta,
+                previous_score,
+                new_score,
+            },
         );
     }
 
@@ -590,7 +613,10 @@ impl IdentityReputationContract {
 
         require_driver_not_suspended(&env, &profile);
 
-        profile.reputation_score = reputation_up(profile.reputation_score, points);
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_up(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
 
         env.storage().persistent().set(&key, &profile);
         env.storage().persistent().extend_ttl(
@@ -599,9 +625,19 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_awarded(&env),),
-            ReputationAwardedEvent { driver, points },
+            ReputationAwardedEvent {
+                driver,
+                points,
+                applied_delta,
+                previous_score,
+                new_score,
+            },
         );
     }
 

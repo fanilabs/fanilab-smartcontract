@@ -76,12 +76,51 @@ export interface CargoDescriptor {
   fragile: boolean;
 }
 
+/**
+ * Delivery metadata written to persistent contract storage.
+ *
+ * **Visibility:** `pickupLocation`, `dropoffLocation`, `cargoDescription`, and
+ * the timestamps (`createdAt`, `estimatedDelivery`) are written on chain and
+ * are publicly readable by anyone inspecting ledger state or contract events.
+ * They must not be treated as confidential application fields.
+ *
+ * **Off-chain references:** Prefer non-sensitive references (e.g. a pickup
+ * zone code, a hashed location id, or an opaque reference resolved by your
+ * own backend) and keep detailed addresses, contact details, and precise
+ * coordinates off chain.
+ *
+ * **Immutability:** Contract storage is append-only from the perspective of
+ * your application. Deleting local application data (databases, caches, or
+ * off-chain records) does not erase historical ledger data; previously
+ * written metadata remains readable on chain.
+ *
+ * @example
+ * ```ts
+ * const metadata: DeliveryMetadata = {
+ *   pickupLocation: 'ZONE-A-HUB-01',      // non-sensitive reference
+ *   dropoffLocation: 'ZONE-B-HUB-07',     // non-sensitive reference
+ *   cargoDescription: {
+ *     weightGrams: 1200,
+ *     category: CargoCategory.Electronics,
+ *     fragile: true,
+ *   },
+ *   createdAt: Math.floor(Date.now() / 1000),
+ *   estimatedDelivery: Math.floor(Date.now() / 1000) + 3600,
+ * };
+ * // Full street addresses stay off chain and are resolved by the app.
+ * ```
+ */
 export interface DeliveryMetadata {
+  /** On-chain, publicly readable. Use a non-sensitive reference, not a full address. */
   pickupLocation: string;
+  /** On-chain, publicly readable. Use a non-sensitive reference, not a full address. */
   dropoffLocation: string;
+  /** On-chain, publicly readable cargo summary (weight, category, fragility). */
   cargoDescription?: CargoDescriptor;
   deliveryId?: bigint;
+  /** On-chain, publicly readable Unix timestamp (seconds). */
   createdAt?: number;
+  /** On-chain, publicly readable Unix timestamp (seconds). */
   estimatedDelivery?: number;
   /** @deprecated Use estimatedDelivery, which is an absolute Unix timestamp. */
   estimatedDistance?: number;

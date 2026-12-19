@@ -873,7 +873,7 @@ fn test_roster_full_lifecycle_add_accept_remove() {
     );
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 1);
     assert_eq!(
-        client.get_fleet_roster(&fleet_id, &0u32, &100u32),
+        client.get_fleet_roster(&fleet_id, &0u32, &100u32).drivers,
         soroban_sdk::vec![&env, driver.clone()]
     );
 
@@ -884,7 +884,10 @@ fn test_roster_full_lifecycle_add_accept_remove() {
         Some(DriverFleetStatus::Removed)
     );
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &100u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
 }
 
 #[test]
@@ -949,6 +952,7 @@ fn test_roster_empty_for_unknown_fleet() {
 
     assert!(client
         .get_fleet_roster(&unknown_fleet_id, &0u32, &100u32)
+        .drivers
         .is_empty());
 }
 
@@ -961,7 +965,10 @@ fn test_cancelled_invite_is_not_in_roster() {
     client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
     client.cancel_invite(&owner, &fleet_id, &driver, &no_co_signers(&env));
 
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &100u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
     // Issue #440: the invite record is preserved as a terminal `Removed`
     // state rather than being deleted, so cancelled invites remain auditable.
     assert_eq!(
@@ -2002,7 +2009,10 @@ fn test_accept_fleet_invite_after_deactivation_leaves_roster_unchanged() {
         .is_err());
 
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &10u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &10u32)
+        .drivers
+        .is_empty());
 }
 
 /// A reactivated fleet accepts its outstanding invite again.
@@ -2066,17 +2076,17 @@ fn test_get_fleet_roster_respects_page_limit() {
     let drivers = fill_roster(&env, &client, &fleet_id, &owner, 5);
 
     let page = client.get_fleet_roster(&fleet_id, &0u32, &2u32);
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.drivers.len(), 2);
     assert_eq!(
-        page,
+        page.drivers,
         soroban_sdk::vec![&env, drivers[0].clone(), drivers[1].clone()]
     );
 
     // Second page continues where the first stopped.
     let page2 = client.get_fleet_roster(&fleet_id, &2u32, &2u32);
-    assert_eq!(page2.len(), 2);
+    assert_eq!(page2.drivers.len(), 2);
     assert_eq!(
-        page2,
+        page2.drivers,
         soroban_sdk::vec![&env, drivers[2].clone(), drivers[3].clone()]
     );
 }
@@ -2093,17 +2103,20 @@ fn test_get_fleet_roster_limit_is_capped_at_max_page_size() {
     // A caller asking for everything gets at most MAX_ROSTER_PAGE_SIZE entries,
     // which is what keeps this call within Soroban's ledger read-entry limits.
     let oversized = client.get_fleet_roster(&fleet_id, &0u32, &u32::MAX);
-    assert_eq!(oversized.len(), MAX_ROSTER_PAGE_SIZE);
-    assert_eq!(oversized.get(0).unwrap(), drivers[0]);
+    assert_eq!(oversized.drivers.len(), MAX_ROSTER_PAGE_SIZE);
+    assert_eq!(oversized.drivers.get(0).unwrap(), drivers[0]);
     assert_eq!(
-        oversized.get(MAX_ROSTER_PAGE_SIZE - 1).unwrap(),
+        oversized.drivers.get(MAX_ROSTER_PAGE_SIZE - 1).unwrap(),
         drivers[MAX_ROSTER_PAGE_SIZE as usize - 1]
     );
 
     // The next page picks up exactly where the capped page stopped.
     let next = client.get_fleet_roster(&fleet_id, &MAX_ROSTER_PAGE_SIZE, &u32::MAX);
-    assert_eq!(next.len(), roster_size - MAX_ROSTER_PAGE_SIZE);
-    assert_eq!(next.get(0).unwrap(), drivers[MAX_ROSTER_PAGE_SIZE as usize]);
+    assert_eq!(next.drivers.len(), roster_size - MAX_ROSTER_PAGE_SIZE);
+    assert_eq!(
+        next.drivers.get(0).unwrap(),
+        drivers[MAX_ROSTER_PAGE_SIZE as usize]
+    );
 }
 
 #[test]
@@ -2112,9 +2125,13 @@ fn test_get_fleet_roster_offset_past_end_returns_empty() {
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
     fill_roster(&env, &client, &fleet_id, &owner, 2);
 
-    assert!(client.get_fleet_roster(&fleet_id, &2u32, &10u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &2u32, &10u32)
+        .drivers
+        .is_empty());
     assert!(client
         .get_fleet_roster(&fleet_id, &50u32, &10u32)
+        .drivers
         .is_empty());
 }
 
@@ -2125,11 +2142,88 @@ fn test_get_fleet_roster_limit_beyond_active_count_is_clamped() {
     let drivers = fill_roster(&env, &client, &fleet_id, &owner, 3);
 
     let page = client.get_fleet_roster(&fleet_id, &1u32, &100u32);
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.drivers.len(), 2);
     assert_eq!(
-        page,
+        page.drivers,
         soroban_sdk::vec![&env, drivers[1].clone(), drivers[2].clone()]
     );
+}
+
+// ── Issue #836 — roster generation for consistent multi-page reads ───────────
+
+/// A client paging through the roster must be able to detect that membership
+/// changed between page reads: removing a driver swaps the last member into
+/// the vacated slot, so the generation returned with each page changes and the
+/// client knows to restart enumeration from offset 0.
+#[test]
+fn test_roster_generation_changes_on_removal_between_page_reads() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let drivers = fill_roster(&env, &client, &fleet_id, &owner, 4);
+
+    // First page of a paged read.
+    let page1 = client.get_fleet_roster(&fleet_id, &0u32, &2u32);
+    assert_eq!(
+        page1.drivers,
+        soroban_sdk::vec![&env, drivers[0].clone(), drivers[1].clone()]
+    );
+    let generation_before = page1.generation;
+
+    // Membership changes mid-enumeration: removing drivers[0] swaps the last
+    // member into slot 0, shifting the remaining entries.
+    client.remove_driver_from_fleet(&fleet_id, &owner, &drivers[0], &no_co_signers(&env));
+
+    // The next page reports a different generation, so the client can detect
+    // that its pages describe different snapshots and restart enumeration.
+    let page2 = client.get_fleet_roster(&fleet_id, &2u32, &2u32);
+    assert_ne!(page2.generation, generation_before);
+
+    // Restarting enumeration from offset 0 with the new generation yields a
+    // consistent snapshot of the current membership.
+    let restarted = client.get_fleet_roster(&fleet_id, &0u32, &10u32);
+    assert_eq!(restarted.generation, page2.generation);
+    assert_eq!(restarted.drivers.len(), 3);
+    assert!(!restarted.drivers.contains(&drivers[0]));
+}
+
+// ── Issue #837 — non-panicking fleet existence query ─────────────────────────
+
+#[test]
+fn test_has_fleet_returns_false_for_unknown_id() {
+    let (_env, client, _admin) = setup_test();
+    assert!(!client.has_fleet(&999));
+}
+
+#[test]
+fn test_has_fleet_returns_true_for_active_and_inactive_fleets() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+    assert!(client.has_fleet(&fleet_id));
+
+    client.deactivate_fleet(&owner, &fleet_id);
+    assert!(!client.get_fleet(&fleet_id).active);
+    assert!(client.has_fleet(&fleet_id));
+}
+
+#[test]
+fn test_has_fleet_distinguishes_empty_roster_from_unknown_fleet() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, _owner, _treasury) = register_fleet(&env, &client);
+
+    // Both an empty existing fleet and an unknown fleet return an empty roster.
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
+    assert!(client
+        .get_fleet_roster(&999u64, &0u32, &100u32)
+        .drivers
+        .is_empty());
+
+    // `has_fleet` disambiguates the two cases.
+    assert!(client.has_fleet(&fleet_id));
+    assert!(!client.has_fleet(&999u64));
 }
 
 // ── Issue #451 tests — accept_fleet_invite requires a registered driver ──────

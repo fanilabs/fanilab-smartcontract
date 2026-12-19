@@ -964,6 +964,19 @@ impl CargoDescriptor {
     }
 }
 
+/// On-chain delivery metadata.
+///
+/// **Visibility:** every field of this struct is written to the contract's
+/// persistent storage and is therefore publicly inspectable by anyone reading
+/// the ledger (and by any indexer consuming emitted events). Nothing here is
+/// confidential. Callers must store only non-sensitive references — for
+/// example a coarse region code or an opaque off-chain record ID — and keep
+/// detailed addresses, contact details, and precise locations in their own
+/// off-chain systems.
+///
+/// **Deletion:** removing or deleting local application data does not erase
+/// historical ledger data. Values written here (and the events that reference
+/// them) remain part of the chain's history and cannot be retracted.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeliveryMetadata {
@@ -973,10 +986,23 @@ pub struct DeliveryMetadata {
     /// (rather than removed) so a `DeliveryMetadata` read back from storage
     /// is self-describing without a second lookup.
     pub delivery_id: u64,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub origin: String,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub destination: String,
+    /// Publicly inspectable on-chain cargo summary. Keep detailed or
+    /// identifying cargo information off chain and reference it by ID.
     pub cargo_description: CargoDescriptor,
+    /// Publicly inspectable ledger timestamp of metadata creation. Persists
+    /// in ledger history even if local application data is later deleted.
     pub created_at: u64,
+    /// Publicly inspectable ledger timestamp for the estimated delivery.
+    /// Persists in ledger history even if local application data is later
+    /// deleted.
     pub estimated_delivery: u64,
 }
 

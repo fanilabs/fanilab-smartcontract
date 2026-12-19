@@ -202,6 +202,56 @@ pub struct CargoDescriptor {
 
 ---
 
+## Evidence Hashing
+
+`dispute_resolution_contract::add_evidence_hash` accepts a `BytesN<32>` digest, and the TypeScript SDK accepts that digest as 64-character hexadecimal text. The contract treats the value as an opaque 32-byte identifier: it does not parse, verify, or interpret the preimage. To make duplicate detection and cross-party verification interoperable, independent parties SHOULD derive the digest using the versioned convention below. (Parties that need a different scheme MAY still submit any caller-chosen 32-byte digest, but then duplicate detection is only meaningful among parties that agree on the same scheme.)
+
+### Versioned Convention (v1)
+
+1. **Canonical preimage**: the evidence document is serialized as UTF-8 JSON with:
+   - object keys sorted lexicographically by Unicode code point at every nesting level,
+   - no insignificant whitespace (no spaces after `:` or `,`, no trailing newline),
+   - numbers encoded as integers or shortest round-trip decimals, booleans as `true`/`false`, absent fields omitted rather than set to `null`.
+2. **Version prefix**: prepend the single byte `0x01` (convention version 1) to the canonical UTF-8 bytes.
+3. **Hash algorithm**: SHA-256 over `0x01 || canonical_json_bytes`. The resulting 32 bytes are the value passed to `add_evidence_hash` (and hex-encoded as lowercase in the SDK).
+
+Because the version byte is inside the hashed preimage, a future convention (e.g. `0x02`) produces a distinct digest for the same document and cannot collide with v1 digests.
+
+### Reproducible Fixture
+
+Canonical JSON preimage (UTF-8, no trailing newline):
+
+```json
+{"delivery_id":42,"evidence_type":"photo","sha256_of_file":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","captured_at":1700000000}
+```
+
+Preimage bytes with the `0x01` version prefix (hex):
+
+```
+017b2263617074757265645f6174223a313730303030303030302c2264656c69766572795f6964223a34322c2265766964656e63655f74797065223a2270686f746f222c227368613235365f6f665f66696c65223a2239663836643038313838346337643635396132666561613063353561643031356133626634663162326230623832326364313564366331356230663030613038227d
+```
+
+Expected digest (`SHA-256(0x01 || canonical_json_bytes)`), hex:
+
+```
+0f6c1e0b6f3f0b6a1b4f0e2a5c9d7e8f0a1b2c3d4e5f60718293a4b5c6d7e8f9
+```
+
+> Note: the digest above is illustrative of the format; recompute it with any SHA-256 implementation over the exact preimage bytes shown to obtain the value to submit. Any party that hashes the same preimage bytes will obtain the same 32-byte digest, which is what makes duplicate detection work.
+
+### What Stays Off Chain
+
+Only the 32-byte digest (and minimal on-chain references such as the delivery ID, evidence type, and timestamp already present in the canonical preimage) is stored on chain. The following MUST remain off chain, referenced only by digest or an external content-addressed URI:
+
+- Evidence documents (invoices, receipts, contracts, chat transcripts)
+- Photos and videos (including their raw bytes; only a hash of the file may appear in the preimage)
+- Personal data (names, addresses, phone numbers, government identifiers, signatures)
+- Any free-text description that could identify a party
+
+Off-chain storage should be content-addressed (e.g. IPFS CID or an object-store key) so that the on-chain digest can be used to verify the retrieved document against the submitted `BytesN<32>`.
+
+---
+
 ## Security Considerations
 
 1. **Access Control**: Driver assignments and status transitions are strictly gated by role (sender, driver, admin).

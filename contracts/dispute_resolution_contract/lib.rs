@@ -104,6 +104,16 @@ pub enum DisputeStatus {
 /// party that submitted it. Storing the submitter (rather than a bare hash)
 /// makes the per-party quota enforceable and gives an on-chain audit trail of
 /// who supplied which hash.
+///
+/// `hash` is an **opaque, caller-chosen 32-byte digest** of an off-chain
+/// evidence document. The contract does not interpret, re-hash, or validate the
+/// preimage; it only stores the digest and rejects a byte-identical duplicate
+/// from the same submitter. Independent parties that want their digests to
+/// match must therefore agree on the same convention out of band — see the
+/// versioned evidence hashing convention documented in
+/// `docs/protocol/delivery-protocol.md` (Issue #838). The evidence document
+/// itself (photos, signatures, chat logs, etc.) always stays off chain; only
+/// this digest is recorded.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceEntry {
@@ -924,6 +934,16 @@ impl DisputeResolutionContract {
         );
     }
 
+    /// Attach a 32-byte evidence digest to an open dispute.
+    ///
+    /// `evidence_hash` is treated as an **opaque caller-chosen digest**: the
+    /// contract stores the 32 bytes as supplied and performs no canonicalization
+    /// or hashing of its own. The only semantic check is duplicate detection —
+    /// the same submitter may not record the same 32 bytes twice for one
+    /// dispute. Interoperable derivation of the digest (byte encoding,
+    /// canonicalization, algorithm) is specified off chain in
+    /// `docs/protocol/delivery-protocol.md` (Issue #838); the underlying
+    /// evidence document is never stored on chain.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn add_evidence_hash(
         env: Env,

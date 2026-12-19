@@ -256,3 +256,90 @@ describe('FleetManagementClient.reactivateFleet', () => {
     expect(scValToNative(args[1] as xdr.ScVal)).toBe(42n);
   });
 });
+
+// ── Issue #836: roster generation for consistent multi-page reads ─────────────
+
+describe('FleetManagementClient.getFleetRoster generation (Issue #836)', () => {
+  it('surfaces the roster generation returned by get_fleet_roster', async () => {
+    const call = mockInvoker({
+      get_fleet_roster: [
+        nativeToScVal({ drivers: [ADMIN], generation: 3n }),
+      ],
+    });
+
+    const result = await client().getFleetRoster({ fleetId: 7n });
+
+    expect(call).toHaveBeenCalledTimes(1);
+    const [fn, args] = call.mock.calls[0];
+    expect(fn).toBe('get_fleet_roster');
+    expect(scValToNative(args[0] as xdr.ScVal)).toBe(7n);
+    expect(result.generation).toBe(3n);
+    expect(result.drivers).toEqual([ADMIN]);
+  });
+
+  it('exposes a changed generation between page reads so clients can detect inconsistency', async () => {
+    const call = mockInvoker({
+      get_fleet_roster: [
+        nativeToScVal({ drivers: [ADMIN, ESCROW_ADDR], generation: 1n }),
+        nativeToScVal({ drivers: [ADMIN], generation: 2n }),
+      ],
+    });
+
+    const fleetClient = client();
+    const page1 = await fleetClient.getFleetRoster({ fleetId: 7n });
+    const page2 = await fleetClient.getFleetRoster({ fleetId: 7n });
+
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(page1.generation).toBe(1n);
+    expect(page2.generation).toBe(2n);
+    expect(page1.generation).not.toBe(page2.generation);
+  });
+});
+
+// ── Issue #837: non-panicking fleet existence query ───────────────────────────
+
+describe('FleetManagementClient.hasFleet (Issue #837)', () => {
+  it('calls has_fleet with the fleet ID and returns false for unknown IDs', async () => {
+    const call = mockInvoker({ has_fleet: [nativeToScVal(false)] });
+
+    const result = await client().hasFleet({ fleetId: 999n });
+
+    expect(result).toBe(false);
+    expect(call).toHaveBeenCalledTimes(1);
+    const [fn, args] = call.mock.calls[0];
+    expect(fn).toBe('has_fleet');
+    expect(args).toHaveLength(1);
+    expect(scValToNative(args[0] as xdr.ScVal)).toBe(999n);
+  });
+
+  it('returns true for existing active and inactive fleets', async () => {
+    const call = mockInvoker({ has_fleet: [nativeToScVal(true)] });
+
+    const fleetClient = client();
+    await expect(fleetClient.hasFleet({ fleetId: 1n })).resolves.toBe(true);
+    await expect(fleetClient.hasFleet({ fleetId: 2n })).resolves.toBe(true);
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it('distinguishes an empty existing roster from an unknown fleet', async () => {
+    const call = mockInvoker({
+      has_fleet: [nativeToScVal(true), nativeToScVal(false)],
+      get_fleet_roster: [nativeToScVal({ drivers: [], generation: 0n })],
+    });
+
+    const fleetClient = client();
+
+    const existing = await fleetClient.hasFleet({ fleetId: 1n });
+    const existingRoster = await fleetClient.getFleetRoster({ fleetId: 1n });
+    const unknown = await fleetClient.hasFleet({ fleetId: 2n });
+
+    expect(existing).toBe(true);
+    expect(existingRoster.drivers).toEqual([]);
+    expect(unknown).toBe(false);
+    expect(call.mock.calls.map((c) => c[0])).toEqual([
+      'has_fleet',
+      'get_fleet_roster',
+      'has_fleet',
+    ]);
+  });
+});

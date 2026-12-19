@@ -139,3 +139,54 @@ describe('escrow_refunded event fixture (#943)', () => {
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });
+
+describe('kyc_status_updated event fixture (#968)', () => {
+  const fixture = loadFixture('kyc_status_updated');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['kyc_status_updated']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // KycStatusUpdatedEvent is a named #[contracttype] struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (driver, kyc_verified), decoded
+    // as a plain JS object.
+    const data = decodeData(fixture) as { driver: string; kyc_verified: boolean };
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.kyc_verified).toBe('boolean');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('reputation_increased event fixture (#969)', () => {
+  const fixture = loadFixture('reputation_increased');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['reputation_increased']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // ReputationIncreasedEvent is a named #[contracttype] struct: an
+    // ScVal::Map with Symbol keys sorted alphabetically
+    // (applied_delta, delivery_id, driver, new_score, points, previous_score),
+    // decoded as a plain JS object. applied_delta is i32 on-chain; scValToNative
+    // decodes all integer ScVal variants as bigint.
+    const data = decodeData(fixture) as {
+      applied_delta: bigint;
+      delivery_id: bigint;
+      driver: string;
+      new_score: bigint;
+      points: bigint;
+      previous_score: bigint;
+    };
+    expect(typeof data.applied_delta).toBe('bigint');
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.new_score).toBe('bigint');
+    expect(typeof data.points).toBe('bigint');
+    expect(typeof data.previous_score).toBe('bigint');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});

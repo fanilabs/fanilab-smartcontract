@@ -25,6 +25,11 @@ This document outlines the available translations of FaniLab documentation.
 - [CONTRIBUTING.md](es/CONTRIBUTING.md) - Español
 - [API.md](es/API.md) - Español
 - [sdk/typescript/README.md](es/sdk/typescript/README.md) - Español
+- [MONITORING.md](es/MONITORING.md) - Monitoreo y Observabilidad
+- [PERFORMANCE.md](es/PERFORMANCE.md) - Guía de Optimización del Rendimiento
+- [SDK_DEPENDENCY_POLICY.md](es/SDK_DEPENDENCY_POLICY.md) - Política de Dependencias del SDK de TypeScript
+- [TESTING.md](es/TESTING.md) - Pruebas
+- Contributions welcome for additional translations
 
 ## Directory Structure
 
@@ -44,6 +49,10 @@ docs/
     ├── README.md         # Spanish translation
     ├── CONTRIBUTING.md   # Spanish translation
     ├── API.md            # Spanish translation
+    ├── MONITORING.md     # Spanish translation
+    ├── PERFORMANCE.md    # Spanish translation
+    ├── SDK_DEPENDENCY_POLICY.md # Spanish translation
+    ├── TESTING.md        # Spanish translation
     └── sdk/
         └── typescript/
             └── README.md # Spanish translation

@@ -1,7 +1,14 @@
 #!/bin/bash
 
 # FaniLab Smart Contracts - Initialization Script
-# Usage: ./initialize-all-contracts.sh [testnet|mainnet]
+# Usage: ./initialize-all-contracts.sh [testnet|mainnet|<local-network>]
+#
+# The network argument may also be a local network name (e.g. "local" or
+# "standalone") configured in the Stellar CLI. For any network, the script
+# reads contract-ids-<network>.json from the project root, so a local run
+# consumes contract-ids-<local-network>.json and never touches the public
+# testnet/mainnet manifests. See docs/DEPLOYMENT.md for the local-network
+# walkthrough.
 
 set -e
 

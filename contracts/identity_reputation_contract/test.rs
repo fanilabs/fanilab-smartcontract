@@ -1430,3 +1430,145 @@ fn test_register_driver_emits_event_with_kyc_and_score() {
     assert!(!profile.kyc_verified);
     assert_eq!(profile.reputation_score, INITIAL_REPUTATION_SCORE);
 }
+
+// ── Issue #832: applied score deltas in reputation events ───────────────────
+
+/// Decode the most recent reputation event payload into its
+/// `(points, applied_delta, previous_score, new_score)` fields.
+fn last_reputation_event(env: &Env) -> (u32, i64, u32, u32) {
+    let (_, data) = last_event(env);
+    let payload: ReputationEventData =
+        ReputationEventData::try_from_val(env, &data).expect("failed to decode reputation event");
+    (
+        payload.points,
+        payload.applied_delta,
+        payload.previous_score,
+        payload.new_score,
+    )
+}
+
+/// Awarding at the ceiling: the requested points are preserved, but the
+/// applied delta is zero and before/after scores are both `MAX_REPUTATION`.
+#[test]
+fn test_award_at_ceiling_reports_zero_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Drive the score to the ceiling first.
+    client.award_reputation(&dispute_contract, &driver, &u32::MAX);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        MAX_REPUTATION
+    );
+
+    // Now award again while already at the ceiling.
+    client.award_reputation(&dispute_contract, &driver, &25u32);
+    assert_last_topic(&env, "reputation_awarded");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 25);
+    assert_eq!(applied_delta, 0);
+    assert_eq!(previous_score, MAX_REPUTATION);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        new_score
+    );
+}
+
+/// Penalizing at the floor: the requested points are preserved, but the
+/// applied delta is zero and before/after scores are both zero.
+#[test]
+fn test_penalty_at_floor_reports_zero_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Drive the score to the floor first.
+    client.decrease_reputation(&dispute_contract, &driver, &u32::MAX);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 0);
+
+    // Now penalize again while already at the floor.
+    client.decrease_reputation(&dispute_contract, &driver, &30u32);
+    assert_last_topic(&env, "reputation_decreased");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 30);
+    assert_eq!(applied_delta, 0);
+    assert_eq!(previous_score, 0);
+    assert_eq!(new_score, 0);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, new_score);
+}
+
+/// Partial clamp: only the remaining headroom is applied, while the requested
+/// points are still reported verbatim.
+#[test]
+fn test_partial_clamp_reports_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Start at 50; request +80 → only +50 is applied.
+    client.award_reputation(&dispute_contract, &driver, &80u32);
+    assert_last_topic(&env, "reputation_awarded");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 80);
+    assert_eq!(applied_delta, 50);
+    assert_eq!(previous_score, 50);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        new_score
+    );
+
+    // Partial clamp on the way down: from 100, request -130 → only -100 applied.
+    client.decrease_reputation(&dispute_contract, &driver, &130u32);
+    assert_last_topic(&env, "reputation_decreased");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 130);
+    assert_eq!(applied_delta, -100);
+    assert_eq!(previous_score, MAX_REPUTATION);
+    assert_eq!(new_score, 0);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, new_score);
+}
+
+/// Event-derived scores stay consistent with contract state across a sequence
+/// of clamped and unclamped mutations.
+#[test]
+fn test_event_derived_scores_match_contract_state() {
+    let (env, _, client, delivery_contract, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    let mut expected = client.get_driver_profile(&driver).reputation_score;
+
+    // Unclamped increase (+5).
+    client.increase_reputation(&delivery_contract, &driver, &1u64, &1000u32, &false);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, expected + 5);
+    assert_eq!(applied_delta, 5);
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+
+    // Clamped increase to the ceiling.
+    client.award_reputation(&dispute_contract, &driver, &u32::MAX);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(applied_delta, (MAX_REPUTATION - expected) as i64);
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+
+    // Clamped decrease to the floor.
+    client.decrease_reputation(&dispute_contract, &driver, &u32::MAX);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, 0);
+    assert_eq!(applied_delta, -(expected as i64));
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+}

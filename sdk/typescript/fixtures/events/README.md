@@ -7,7 +7,7 @@ decodes a real contract-emitted event correctly.
 
 ## Status: XDR bytes not yet generated
 
-The fixtures in this directory were added for issues #943, #944, #945 and
+The fixtures in this directory were added for issues #937, #938, #943, #944, #945 and
 #946, each of which has a matching Rust test (see each fixture's
 `regenerate` field) that:
 

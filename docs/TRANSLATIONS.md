@@ -21,6 +21,10 @@ This document outlines the available translations of FaniLab documentation.
 - Contributions welcome for additional translations
 
 ### Simplified Chinese (zh-Hans)
+- [ERROR_CODES.md](zh-Hans/ERROR_CODES.md) - 简体中文
+- [GOVERNANCE.md](zh-Hans/GOVERNANCE.md) - 简体中文
+- [MIGRATION_GUIDE.md](zh-Hans/MIGRATION_GUIDE.md) - 简体中文
+- [DEPLOYMENT.md](zh-Hans/DEPLOYMENT.md) - 简体中文
 - [UPGRADE_GUIDE.md](zh-Hans/UPGRADE_GUIDE.md) - 简体中文
 - [smart-contract-architecture.md](zh-Hans/architecture/smart-contract-architecture.md) - 简体中文
 - [event-system.md](zh-Hans/architecture/event-system.md) - 简体中文
@@ -138,6 +142,10 @@ docs/
 │       └── typescript/
 │           └── README.md  # Arabic translation of sdk/typescript/README.md
 └── zh-Hans/
+    ├── ERROR_CODES.md    # Simplified Chinese translation
+    ├── GOVERNANCE.md     # Simplified Chinese translation
+    ├── MIGRATION_GUIDE.md # Simplified Chinese translation
+    ├── DEPLOYMENT.md     # Simplified Chinese translation
     ├── TESTING.md        # Simplified Chinese translation
     ├── MONITORING.md     # Simplified Chinese translation
     ├── PERFORMANCE.md    # Simplified Chinese translation
@@ -202,6 +210,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **Spanish (translation guide)**: [Leer la guía de traducciones en Español](es/TRANSLATIONS.md)
 - **Simplified Chinese**: [阅读简体中文文档](zh-Hans/TESTING.md)
 - **Simplified Chinese (upgrade guide)**: [以简体中文阅读](zh-Hans/UPGRADE_GUIDE.md)
+- **Simplified Chinese (error codes)**: [阅读简体中文版错误代码参考](zh-Hans/ERROR_CODES.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

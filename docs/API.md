@@ -47,6 +47,7 @@ These indexes are automatically maintained by the respective contracts and are b
 
 **Fleet Management Contract:**
 - `get_fleet_roster(fleet_id: FleetId, offset: u32, limit: u32) -> Vec<Address>` — a page of active drivers in a fleet (limit clamped to 100)
+- `get_fleet_roster_generation(fleet_id: FleetId) -> u64` — the roster generation for a fleet; increments on every membership change
 
 ### Pagination Guidelines
 
@@ -2249,6 +2250,26 @@ Retrieve the stored profile for a fleet.
 **Errors:**
 - `FleetNotFound` - No fleet with that ID exists
 
+#### `has_fleet`
+Check whether a fleet record exists without panicking (Issue #837).
+
+**Parameters:**
+- `fleet_id: FleetId` - Fleet identifier
+
+**Returns:** `bool` — `true` if a fleet with that ID exists (whether active or
+deactivated), `false` for an unknown ID
+
+**Authorization:** None required — read-only, no state mutation
+
+**Notes:**
+- Never panics for an unknown ID — use this to guard calls to `get_fleet`.
+- `get_fleet_roster` returns an empty vector for both an unknown fleet and an
+  existing fleet with no active drivers. Combine `has_fleet` with
+  `get_fleet_roster` (or `get_fleet_roster_generation`) to distinguish the two.
+- `get_fleet` behavior is unchanged: it still panics with `FleetNotFound` for
+  missing records.
+======
+
 #### `deactivate_fleet`
 Deactivate an active fleet. This is a terminal lifecycle step: new invitations are rejected and `get_payout_address` falls back to the driver's own address until a fleet is reactivated or replaced.
 
@@ -2489,6 +2510,30 @@ Return a page of the active roster of drivers for a fleet.
 **Returns:** `Vec<Address>` — the requested page, clamped to the fleet's actual active driver count
 
 **Notes:** The roster is stored as individually keyed entries, so unbounded enumeration would exceed Soroban's ledger read-entry limits for large fleets (Issue #442). Iterate `offset` in `limit`-sized steps to page through the full roster.
+
+**Consistency across pages (Issue #836):** Removing a driver swaps the last
+roster member into the vacated slot, so the roster order can change between
+page reads. Read `get_fleet_roster_generation(fleet_id)` before the first page
+and again after each page; if the generation changed, the pages describe
+different snapshots and enumeration must be restarted from `offset = 0`.
+
+#### `get_fleet_roster_generation`
+Return the current roster generation for a fleet (Issue #836).
+
+**Parameters:**
+- `fleet_id: FleetId` - Fleet identifier
+
+**Returns:** `u64` — a monotonically increasing counter that is incremented on
+every membership change (invite accepted, driver removed, invite cancelled)
+
+**Authorization:** None required — read-only, no state mutation
+
+**Notes:**
+- Use this to detect membership changes between paginated `get_fleet_roster`
+  calls. If the generation differs from the value observed when enumeration
+  started, discard the collected pages and restart from `offset = 0`.
+- Returns `0` for a fleet that has never had a membership change, and for an
+  unknown fleet ID (use `has_fleet` to distinguish the two).
 
 #### `configure_signers`
 Configure the signer set and signature threshold for a fleet.
@@ -3119,6 +3164,10 @@ Get a page of drivers in a fleet (both pending and active).
 
 **Returns:** `Vec<Address>` — list of driver addresses for the requested page
 
+**Notes:** Membership changes can reorder the roster between page reads. Read
+`get_fleet_roster_generation(fleet_id)` before and after each page and restart
+enumeration from `offset = 0` if the generation changed (Issue #836).
+
 ---
 
 ## Shared Types
@@ -3210,6 +3259,58 @@ pub struct DeliveryMetadata {
     pub estimated_delivery: u64,
 }
 ```
+
+### Delivery Metadata Visibility
+
+`DeliveryMetadata` is written directly into persistent contract storage by
+`create_delivery` and `create_deliveries_batch`. **Every field is publicly
+readable from ledger state** — anyone can call `get_delivery` or inspect the
+ledger, so none of these values may be treated as confidential application
+fields.
+
+| Field | Written on chain | Visibility |
+|-------|------------------|------------|
+| `delivery_id` | Yes | Public |
+| `origin` | Yes | Public |
+| `destination` | Yes | Public |
+| `cargo_description` (`weight_grams`, `category`, `fragile`) | Yes | Public |
+| `created_at` | Yes | Public |
+| `estimated_delivery` | Yes | Public |
+
+**Off-chain reference boundaries:** Store only non-sensitive references on
+chain (for example, hashed or opaque location IDs) and keep detailed street
+addresses, recipient contact details, and other personal data in your own
+off-chain system. The on-chain `origin` and `destination` strings must still be
+2–256 bytes, so an opaque reference such as `"loc:9f2c1a"` satisfies validation
+without disclosing the real address.
+
+**Example — non-sensitive references:**
+```rust
+use shared_types::{DeliveryMetadata, CargoDescriptor, CargoCategory};
+
+// Detailed addresses live in the application's off-chain database, keyed by
+// these opaque references. Only the references are written on chain.
+let metadata = DeliveryMetadata {
+    delivery_id: 1,
+    origin: String::from_str(&env, "loc:9f2c1a"),      // opaque pickup reference
+    destination: String::from_str(&env, "loc:4b7e02"), // opaque drop-off reference
+    cargo_description: CargoDescriptor {
+        weight_grams: 50000,
+        category: CargoCategory::Electronics,
+        fragile: true,
+    },
+    created_at: env.ledger().timestamp(),
+    estimated_delivery: env.ledger().timestamp() + 86400 * 3,
+};
+
+let delivery_id = delivery_contract.create_delivery(&sender, &recipient, &metadata);
+```
+
+**Deletion does not erase history:** Deleting local application data or
+off-chain records does not erase historical ledger data. Values written to
+persistent contract storage remain readable from the ledger (and from any
+event-replay index built from it) for as long as the ledger history is
+retained. Treat anything placed in `DeliveryMetadata` as permanently public.
 
 #### `CargoDescriptor`
 ```rust

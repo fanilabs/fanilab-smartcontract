@@ -403,6 +403,13 @@ Each tier maps a sender-volume threshold (see `get_sender_volume`) to a discount
 ascending by `volume_threshold` (no duplicates, no descending runs) and each
 `discount_bps` must not exceed the max platform fee (1000 = 10%).
 
+**Units:** `volume_threshold` is compared against the sender's **completed
+settlement count** (`SenderVolume`, a `u32`), *not* against token amounts or
+monetary value. A threshold of `1_000` means "after 1,000 completed
+settlements", regardless of whether each settlement was worth 1 USDC or
+1,000,000 USDC. See [`get_sender_volume`](#get_sender_volume) for the exact
+increment rules and a worked example.
+
 **Parameters:**
 - `admin: Address` - Admin address
 - `tiers: Vec<VolumeTier>` - Ordered list of `VolumeTier { volume_threshold: u32, discount_bps: u32 }`
@@ -942,14 +949,69 @@ is the key metric referenced by `docs/MONITORING.md` and the basis for
 **Returns:** `i128`
 
 #### `get_sender_volume`
-Returns the sender's payout count, incremented each time a payout is executed
-for the sender, used to select the applicable volume-discount tier. Returns `0`
-for a sender with no payouts yet.
+Returns the sender's **completed-settlement count** — a `u32` counter, starting
+at `0`, that is incremented by exactly **one** each time a settlement for that
+sender completes successfully. It is used to select the applicable
+volume-discount tier from [`get_volume_tiers`](#get_volume_tiers). Returns `0`
+for a sender with no completed settlements yet.
 
 **Parameters:**
 - `sender: Address` - Sender address
 
-**Returns:** `u32`
+**Returns:** `u32` — number of completed settlements (transaction count)
+
+**Units — what the counter is *not*:**
+- It is **not** a token amount and **not** a monetary value. The escrowed
+  `amount` (an `i128` in raw token units) is a completely separate quantity.
+- A single 1,000,000-unit escrow increments the counter by `1`, exactly like a
+  single 1-unit escrow. Ten 1-unit escrows increment it by `10`.
+- Consequently, tier thresholds are expressed in *settlement counts*: a tier at
+  `volume_threshold: 1_000` is reached on the sender's 1,000th completed
+  settlement, not when cumulative value reaches 1,000 tokens.
+
+**Settlement paths that increment the counter** (each successful payout of a
+sender's escrow adds exactly `1`):
+- `release_escrow` — direct release to the driver
+- `release_holdback_escrow` — recipient- or admin-driven holdback release
+- `release_expired_holdback` — permissionless release after the holdback window
+- `resolve_dispute` with `release_to_driver = true` — dispute resolved in the
+  driver's favour
+- `resolve_dispute_split` — dispute split; the sender's escrow is settled, so
+  the counter advances by one
+
+Refunds (`refund_escrow`, `reclaim_expired_escrow`) and dispute verdicts that
+return funds to the sender do **not** increment the counter — no payout was
+executed.
+
+**Worked example — when a threshold starts affecting fees:**
+
+Assume the base platform fee is `250` bps (2.5%) and the tier table is:
+
+| `volume_threshold` | `discount_bps` | Effective fee |
+|--------------------|----------------|---------------|
+| `0`                | `0`            | 250 bps (2.5%) |
+| `1_000`            | `100`          | 150 bps (1.5%) |
+| `10_000`           | `250`          | 0 bps (0%)     |
+
+A sender starts with `get_sender_volume(sender) == 0` and pays the 250 bps base
+fee. After 999 completed settlements the counter reads `999`, which is still
+below the `1_000` threshold, so the 1,000th settlement is **still charged the
+base 250 bps fee** — the counter is read before the settlement is applied. The
+counter becomes `1_000` once that settlement completes, so the **1,001st**
+settlement is the first one charged the discounted 150 bps fee.
+
+```rust
+// Before the 1,000th settlement:
+assert_eq!(escrow_contract.get_sender_volume(&sender), 999);
+// ... the 1,000th settlement executes at the base 250 bps fee ...
+assert_eq!(escrow_contract.get_sender_volume(&sender), 1_000);
+// The 1,001st settlement is the first to receive the 100 bps discount.
+```
+
+**Distinction from escrow amount:** `EscrowRecord.amount` records *how much
+value* is locked for one delivery; `get_sender_volume` records *how many*
+settlements that sender has completed. The two are independent — a sender with
+one large escrow and a sender with one tiny escrow both have a volume of `1`.
 
 #### `get_volume_tiers`
 Returns the configured volume-discount tier table as an ordered list of
@@ -2348,6 +2410,30 @@ Accept a pending admin-proposed owner reassignment. Only the exact proposed addr
 #### `admin_force_update_treasury`
 Emergency override that replaces the fleet treasury without waiting for the owner's timelock. This bypasses the normal owner-initiated treasury-change flow and clears any pending owner-side update so it cannot overwrite the emergency address later.
 
+**Scope — existing vs. future escrows (important):**
+- **Future escrows:** any escrow created *after* this call snapshots the new
+  treasury into its `EscrowPayoutAddress` at creation time, so its driver
+  payout is routed to the emergency treasury.
+- **Existing escrows:** escrows that already exist keep the
+  `EscrowPayoutAddress` recorded when they were created. `payout_driver`
+  honours that snapshot and does **not** re-read the fleet treasury, so this
+  call does **not** redirect payouts for already-funded escrows. It is not an
+  immediate redirect of in-flight payouts.
+
+**Identifying existing snapshotted payouts:** read each escrow record and
+inspect its stored `EscrowPayoutAddress` (the destination captured at creation)
+rather than the fleet profile's current `treasury`. Escrows whose snapshot
+still points at the old treasury will continue paying the old treasury until
+they settle; only escrows created after the emergency update carry the new
+address.
+
+```rust
+// Existing escrows keep their creation-time snapshot:
+let escrow = escrow_contract.get_escrow(&delivery_id);
+// escrow.payout_address is the destination payout_driver will honour,
+// even if fleet_management_contract.get_fleet(&fleet_id).treasury changed.
+```
+
 **Parameters:**
 - `admin: Address` - Contract admin
 - `fleet_id: FleetId` - Fleet identifier
@@ -2571,6 +2657,13 @@ Return the address the escrow contract should route funds to for a given driver 
 - `fleet_id: FleetId` - Fleet identifier
 
 **Returns:** `Address` — the fleet treasury if the driver is an active member; otherwise the driver's own address
+
+**Note on timing:** this value is consulted when an escrow is *created* and
+stored as the escrow's `EscrowPayoutAddress` snapshot. `payout_driver` honours
+that snapshot at settlement time, so later fleet treasury changes (including
+`admin_force_update_treasury`) affect only escrows created afterwards. See
+[`admin_force_update_treasury`](#admin_force_update_treasury) for how to
+identify existing snapshotted payouts.
 
 ---
 
@@ -3110,7 +3203,38 @@ Return the driver's preferred asset for payment, if one has been set.
 **Parameters:**
 - `_driver: Address` - Driver address
 
-**Returns:** `Option<Address>`
+**Returns:** `Option<Address>` — the preferred payout token, or `None` when no
+preference is set
+
+**Timing — preferences are read at settlement time, not at funding time:**
+`payout_driver` queries `get_driver_preference` when the escrow is *settled*,
+rather than snapshotting the preferred asset when the escrow is funded. A
+preference change therefore affects **already-funded escrows** that have not yet
+settled. This differs from the fleet treasury destination, which *is*
+snapshotted into `EscrowPayoutAddress` at escrow creation and is unaffected by
+later fleet changes.
+
+**Funded-before-change example:**
+1. A sender funds an escrow for driver D while D's preference is `None` (or
+   `USDC`).
+2. Before the escrow settles, D sets their preference to `EURC`.
+3. When the escrow settles, `payout_driver` reads the *current* preference and
+   pays out in `EURC` — the change applies to the escrow that was funded before
+   the change.
+
+**Default-token path:** when `get_driver_preference` returns `None`, the payout
+uses the protocol's default token (the escrow's configured token) with no swap.
+Clearing a preference (setting it back to `None`) therefore returns the driver
+to the default-token path for all subsequent settlements, including escrows
+funded while a preference was set.
+
+**Interaction with fleet treasury routing:** asset selection and destination
+routing are independent. The *destination* (fleet treasury vs. the driver's own
+address) is fixed by the `EscrowPayoutAddress` snapshot taken at escrow
+creation, while the *asset* is chosen at settlement time from the driver's
+current preference. A preference change alters which token is paid but never
+changes where it is sent; a fleet treasury change alters future destinations
+but never changes the asset.
 
 ### Settlement Operations
 
@@ -3247,6 +3371,12 @@ pub struct EscrowRecord {
     pub disputed_at: Option<u64>,
 }
 ```
+
+`amount` is the escrowed value in raw token units (`i128`) and is unrelated to
+[`get_sender_volume`](#get_sender_volume), which counts completed settlements
+(`u32`). The payout destination recorded at creation (`EscrowPayoutAddress`) is
+honoured by `payout_driver` at settlement time and is not rewritten by later
+fleet treasury updates.
 
 #### `DeliveryMetadata`
 ```rust

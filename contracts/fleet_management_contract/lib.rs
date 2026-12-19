@@ -44,7 +44,9 @@ pub const MAX_CO_SIGNERS: u32 = MAX_SIGNERS_PER_FLEET;
 
 /// Minimum delay between proposing a fleet treasury change and it becoming
 /// eligible for confirmation, giving active drivers advance notice before
-/// their future payouts are redirected (Issue #70).
+/// the treasury used for future escrow payout snapshots changes (Issue #70).
+/// Already-created escrows keep the `EscrowPayoutAddress` recorded at creation
+/// time and are not redirected by this change.
 pub const TREASURY_CHANGE_TIMELOCK_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 pub const PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
 
@@ -820,14 +822,23 @@ impl FleetManagementContract {
     /// Force-update a fleet's treasury address without the fleet owner's
     /// cooperation and without waiting for a timelock to expire.
     ///
-    /// This is an emergency path for when a fleet treasury key is compromised
-    /// and active driver payouts need to be redirected immediately.  Only the
-    /// contract admin may call this.  The function emits a dedicated
+    /// This is an emergency path for when a fleet treasury key is compromised.
+    /// Only the contract admin may call this.  The function emits a dedicated
     /// `fleet_treasury_force_updated` event, distinguishable from both
     /// owner-initiated proposals (`fleet_treasury_change_proposed`) and
     /// owner-initiated confirmations (`fleet_treasury_updated`), so that
     /// off-chain monitors can distinguish emergency admin overrides from normal
     /// treasury updates.
+    ///
+    /// Scope of the recovery (Issue #842): this update only changes the fleet
+    /// treasury used for *future* escrow payout snapshots.  Escrow creation
+    /// stores the resolved payout destination in the escrow's
+    /// `EscrowPayoutAddress`, and `payout_driver` honors that snapshot, so
+    /// already-created escrows continue paying to their recorded address and
+    /// are **not** redirected by this call.  Operators must not assume an
+    /// emergency treasury update changes an already-recorded payout
+    /// destination; to identify existing snapshotted payouts, inspect each
+    /// escrow's stored `EscrowPayoutAddress`.
     ///
     /// If there is a pending owner-initiated treasury change in progress it is
     /// cleared, preventing it from overwriting the admin-set address after
@@ -892,7 +903,9 @@ impl FleetManagementContract {
     /// it becomes eligible for confirmation only after
     /// `TREASURY_CHANGE_TIMELOCK_SECONDS` have elapsed, giving active drivers
     /// advance notice (via the `fleet_treasury_change_proposed` event) before
-    /// their future payouts are redirected. Proposing again before
+    /// the treasury used for future escrow payout snapshots changes.  Escrows
+    /// already created keep their stored `EscrowPayoutAddress` and are not
+    /// redirected. Proposing again before
     /// confirmation overwrites the pending change and restarts the timelock.
     /// `co_signers` supplies any additional signer authorizations needed to
     /// satisfy the fleet's `signature_threshold` beyond `owner` alone — pass
@@ -1015,8 +1028,10 @@ impl FleetManagementContract {
     }
 
     /// Return the pending treasury change for a fleet, if any, so off-chain
-    /// clients (e.g. driver apps) can display the upcoming payout redirect
-    /// and its activation time.
+    /// clients (e.g. driver apps) can display the upcoming change to the
+    /// treasury used for future escrow payout snapshots and its activation
+    /// time.  Already-created escrows are unaffected: they pay to the
+    /// `EscrowPayoutAddress` recorded when they were created.
     pub fn get_pending_treasury_update(env: Env, fleet_id: u64) -> Option<PendingTreasuryChange> {
         env.storage()
             .persistent()
@@ -1473,6 +1488,11 @@ impl FleetManagementContract {
     ///
     /// Returns the fleet's treasury if the driver is an active member of that
     /// fleet, otherwise returns the driver's own address.
+    ///
+    /// This is consulted when an escrow is created and the result is stored as
+    /// the escrow's `EscrowPayoutAddress`; `payout_driver` then honors that
+    /// snapshot.  Changing the fleet treasury therefore affects only future
+    /// escrow snapshots, not already-created escrows.
     #[allow(deprecated)]
     pub fn get_payout_address(env: Env, driver: Address, fleet_id: u64) -> Address {
         env.storage().instance().extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);

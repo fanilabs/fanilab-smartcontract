@@ -172,6 +172,14 @@ impl SettlementContract {
     /// survives independently of the contract's instance entry, and both the
     /// preference and instance-entry TTLs are extended on every write (Issue #459).
     ///
+    /// Timing (Issue #841): the escrow contract's `payout_driver` queries
+    /// `get_driver_preference` at settlement time rather than snapshotting the
+    /// preferred asset when an escrow is funded. A preference set or changed
+    /// here therefore applies to escrows that were already funded before the
+    /// change. For example, if a driver funds an escrow while preferring token
+    /// A and then calls `set_driver_preference` with token B before settlement,
+    /// the payout is routed to token B.
+    ///
     /// Emits `driver_preference_updated` so indexers can track preference
     /// changes (Issue #589).
     pub fn set_driver_preference(env: Env, driver: Address, to_token: Address) {
@@ -205,6 +213,12 @@ impl SettlementContract {
     ///
     /// Any driver may clear their own preference; the caller must authenticate
     /// as the driver (Issue #589).
+    ///
+    /// Removing the preference restores the default-token path: `payout_driver`
+    /// sees `None` from `get_driver_preference` at settlement time and pays the
+    /// driver in the default native escrow token. Like setting a preference,
+    /// clearing one takes effect for already-funded escrows that have not yet
+    /// settled (Issue #841).
     pub fn clear_driver_preference(env: Env, driver: Address) {
         driver.require_auth();
         let driver_clone = driver.clone();
@@ -222,7 +236,18 @@ impl SettlementContract {
         );
     }
 
-    /// Get driver's preferred asset for payment
+    /// Get driver's preferred asset for payment.
+    ///
+    /// Read by the escrow contract's `payout_driver` at settlement time, not at
+    /// funding time, so preference changes affect already-funded escrows
+    /// (Issue #841). Returns `None` when no preference is set, in which case
+    /// settlement falls back to the default native escrow token.
+    ///
+    /// This asset selection is independent of fleet treasury routing: the fleet
+    /// treasury destination is snapshotted when an escrow is funded, while the
+    /// payout asset is queried here at settlement. Changing a preference alters
+    /// which asset is paid out but never redirects the snapshotted treasury
+    /// destination (Issue #841).
     pub fn get_driver_preference(env: Env, driver: Address) -> Option<Address> {
         env.storage()
             .instance()
@@ -232,6 +257,11 @@ impl SettlementContract {
     }
 
     /// Swap escrow-funded tokens through the configured router.
+    ///
+    /// Note (Issue #840): this swap does not itself increment `SenderVolume`.
+    /// `SenderVolume` is a completed-settlement counter maintained by the
+    /// escrow contract, which increments the sender's counter by one when a
+    /// settlement path completes.
     pub fn execute_settlement_swap(
         env: Env,
         caller: Address,

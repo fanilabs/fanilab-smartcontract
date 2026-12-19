@@ -153,6 +153,83 @@ export class DisputeResolutionClient {
     const result = await this.invoker.call('get_disputes_page', [u32(offset), u32(pageSize)], options);
     return (result as unknown[]).map((deliveryId) => BigInt(String(deliveryId)));
   }
+
+  /**
+   * Read the pending high-value resolution proposal for a dispute.
+   *
+   * Returns `null` when the contract reports no pending resolution (for
+   * example after the dispute was completed or the proposal was replaced).
+   */
+  async getPendingResolution(
+    deliveryId: bigint,
+    options?: ContractInvokeOptions
+  ): Promise<DisputeResolutionTypes.PendingResolutionView | null> {
+    const result = await this.invoker.call('get_pending_resolution', [u64(deliveryId)], options);
+    return decodePendingResolution(result);
+  }
+}
+
+/**
+ * Decode the optional pending-resolution view returned by the contract.
+ *
+ * The contract surfaces an absent proposal as `null`/`undefined` (or an
+ * empty option wrapper), which maps to `null` so observers can distinguish
+ * "no pending resolution" from a concrete proposal.
+ */
+function decodePendingResolution(value: unknown): DisputeResolutionTypes.PendingResolutionView | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return null;
+    }
+    if (value.length === 1) {
+      return decodePendingResolution(value[0]);
+    }
+    throw new Error(`Invalid pending resolution tuple: expected at most one entry, received ${value.length}`);
+  }
+  const record = value as Record<string, unknown>;
+  const verdict = decodeResolutionVerdict(record.verdict);
+  const rawSplitBps = record.split_bps ?? record.splitBps ?? null;
+  const splitBps = rawSplitBps === null || rawSplitBps === undefined ? null : Number(rawSplitBps);
+  const rawApprover = record.approver;
+  if (rawApprover === null || rawApprover === undefined) {
+    throw new Error('Invalid pending resolution: missing approver');
+  }
+  return {
+    verdict,
+    splitBps,
+    approver: String(rawApprover),
+  };
+}
+
+/**
+ * Decode a `ResolutionVerdict` enum value into its normalized shape.
+ *
+ * Accepts the tuple-wrapped enum form (`[Symbol('RefundSender')]`), a bare
+ * symbol name, or a single-key object (`{ Split: 5000 }`), and rejects
+ * unknown variants instead of returning an invalid verdict.
+ */
+function decodeResolutionVerdict(value: unknown): DisputeResolutionTypes.ResolutionVerdict {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if ('Split' in record) {
+      return { Split: Number(record.Split) };
+    }
+    if ('split' in record) {
+      return { Split: Number(record.split) };
+    }
+  }
+  const variant = normalizeEnumVariant(value);
+  switch (variant) {
+    case 'RefundSender':
+      return 'RefundSender';
+    case 'PayDriver':
+      return 'PayDriver';
+    default:
+      throw new Error(`Unknown ResolutionVerdict variant: ${variant}`);
+  }
 }
 
 /**

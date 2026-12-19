@@ -1,0 +1,460 @@
+# نظام أحداث FaniLab المركزي
+
+## نظرة عامة
+
+تُصدر عقود FaniLab معظم أحداثها على السلسلة (on-chain) عبر دوال المساعدة المركزية
+`shared_types::events`، إلا أن قاعدة الشفرة الحية تحتوي أيضًا على عدد من سلاسل المواضيع
+(topic strings) المضمَّنة لأحداث أُضيفت قبل التوحيد أو تبقى مواضيع خاصة الحالة. لذلك فإن
+مصدر الحقيقة الموثوق هو الشفرة الفعلية نفسها، لا افتراض أن كل موضوع يجب أن يمر عبر وحدة
+مساعدة واحدة.
+
+تتبع معظم عمليات الإصدار هذا النمط:
+1. **دالة مساعدة للموضوع (topic helper)** من `shared_types::events` — مثل، `events::delivery_created(&env)`
+2. **بنية حمولة مُصنَّفة (typed payload struct)** من `shared_types` — مثل، `DeliveryCreatedEvent { ... }`
+
+لا تزال بعض الأحداث الحية تُصدَر باستدعاءات `Symbol::new(env, "...")` المضمَّنة، خصوصًا في
+تدفقات الإدارة (admin) والنزاع (dispute) والتجميد (holdback) والخزينة (treasury). تلك
+المواضيع مُدرَجة هنا صراحةً كي يتطابق توثيق المراقبة والفهرسة مع سلوك العقد الحالي.
+
+---
+
+## تخطيط الوحدة (Module Layout)
+
+```
+contracts/shared_types/lib.rs
+├── pub mod events          ← جميع دوال مساعدة رموز المواضيع (topic Symbol helpers)
+├── DeliveryCreatedEvent
+├── EscrowFundedEvent
+├── DriverAssignedEvent
+├── DeliveryConfirmedEvent
+├── EscrowReleasedEvent
+├── DeliveryDisputedEvent
+├── EscrowRefundedEvent
+├── DisputeResolvedEvent
+├── FleetRegisteredEvent
+├── FleetTreasuryUpdatedEvent
+├── DriverInvitedEvent
+├── InviteAcceptedEvent
+├── DriverRemovedEvent
+├── DisputeRaisedEvent
+├── DisputeResolvedRefundEvent
+├── DisputeResolvedSplitEvent
+├── DisputeResolvedPayoutEvent
+├── DriverRegisteredEvent
+├── UserRegisteredEvent
+├── KycStatusUpdatedEvent
+├── ReputationIncreasedEvent
+└── ReputationDecreasedEvent
+```
+
+---
+
+## دوال مساعدة المواضيع (Topic Helpers)
+
+تعيش جميع دوال مساعدة المواضيع في `shared_types::events`. تُغلّف كل دالة مساعدة
+`Symbol::new(env, "<name>")`:
+
+| الدالة المساعدة | سلسلة الرمز (Symbol string) | تُستخدَم بواسطة |
+|---|---|---|
+| `delivery_created` | `"delivery_created"` | `delivery_contract` |
+| `delivery_cancelled` | `"delivery_cancelled"` | `delivery_contract` |
+| `delivery_in_transit` | `"delivery_in_transit"` | `delivery_contract` |
+| `driver_assigned` | `"driver_assigned"` | `delivery_contract` |
+| `delivery_confirmed` | `"delivery_confirmed"` | `delivery_contract` |
+| `delivery_disputed` | `"delivery_disputed"` | `delivery_contract`, `escrow_contract` |
+| `escrow_funded` | `"escrow_funded"` | `escrow_contract` |
+| `escrow_released` | `"escrow_released"` | `escrow_contract` |
+| `escrow_refunded` | `"escrow_refunded"` | `escrow_contract` |
+| `dispute_resolved` | `"dispute_resolved"` | `escrow_contract` |
+| `fleet_registered` | `"fleet_registered"` | `fleet_management_contract` |
+| `fleet_treasury_updated` | `"fleet_treasury_updated"` | `fleet_management_contract` |
+| `driver_invited` | `"driver_invited"` | `fleet_management_contract` |
+| `invite_accepted` | `"invite_accepted"` | `fleet_management_contract` |
+| `driver_removed` | `"driver_removed"` | `fleet_management_contract` |
+| `dispute_raised` | `"dispute_raised"` | `dispute_resolution_contract` |
+| `evidence_added` | `"evidence_added"` | `dispute_resolution_contract` |
+| `dispute_resolved_refund` | `"dispute_resolved_refund"` | `dispute_resolution_contract` |
+| `dispute_resolved_split` | `"dispute_resolved_split"` | `dispute_resolution_contract` |
+| `dispute_resolved_payout` | `"dispute_resolved_payout"` | `dispute_resolution_contract` |
+| `driver_registered` | `"driver_registered"` | `identity_reputation_contract` |
+| `user_registered` | `"user_registered"` | `identity_reputation_contract` |
+| `kyc_status_updated` | `"kyc_status_updated"` | `identity_reputation_contract` |
+| `reputation_increased` | `"reputation_increased"` | `identity_reputation_contract` |
+| `reputation_decreased` | `"reputation_decreased"` | `identity_reputation_contract` |
+| `authorized_contract_updated` | `"authorized_contract_updated"` | `identity_reputation_contract` |
+| `delivery_contract_updated` | `"delivery_contract_updated"` | `identity_reputation_contract` |
+| `dispute_contract_updated` | `"dispute_contract_updated"` | `identity_reputation_contract` |
+| `reputation_config_updated` | `"reputation_config_updated"` | `identity_reputation_contract` |
+| `protocol_initialized` | `"protocol_initialized"` | `escrow_contract` |
+| `fee_updated` | `"fee_updated"` | `escrow_contract` |
+| `settlement_contract_proposed` | `"settlement_contract_proposed"` | `escrow_contract` |
+| `settlement_contract_updated` | `"settlement_contract_updated"` | `escrow_contract` |
+| `admin_transferred` | `"admin_transferred"` | `escrow_contract` |
+| `admin_proposed` | `"admin_proposed"` | `escrow_contract` |
+| `admin_proposal_cancelled` | `"admin_proposal_cancelled"` | `escrow_contract` |
+| `protocol_pause_status_changed` | `"protocol_pause_status_changed"` | `escrow_contract` |
+| `delivery_contract_initialized` | `"delivery_contract_initialized"` | `delivery_contract` |
+
+لا تزال العقود الحية تُصدر حاليًا مجموعة من المواضيع المضمَّنة بالإضافة إلى مجموعة
+الدوال المساعدة المشتركة. تشمل هذه أحداث قائمة المسؤولين الإدارية، وأحداث
+التجميد/التجميد المؤقت (holdback/freeze)، وأحداث تهيئة الخزينة والموقّعين، وتحديثات
+الكنس (sweep) والحجم.
+
+### عمليات إصدار المواضيع المضمَّنة الموجودة حاليًا في العقود الحية
+
+| سلسلة الموضوع | الدالة/الدوال المُصدِرة | شكل الحمولة |
+|---|---|---|
+| `admin_added` | `dispute_resolution_contract::add_admin` | `(caller, new_admin)` |
+| `admin_removed` | `dispute_resolution_contract::remove_admin` | `(caller, old_admin)` |
+| `escrow_holdback_marked` | `escrow_contract::mark_holdback_escrow` | `(caller, timestamp)` مع `delivery_id` في زوج الموضوع (topic tuple) |
+| `funds_frozen` | `escrow_contract::freeze_funds` | `(caller, timestamp)` مع `delivery_id` في زوج الموضوع |
+| `holdback_expired_released` | `escrow_contract::release_expired_holdback` | `(driver, amount, platform_fee)` مع `delivery_id` في زوج الموضوع |
+| `holdback_window_updated` | `escrow_contract::set_holdback_window` | `(admin, new_window_seconds)` |
+| `signers_configured` | `fleet_management_contract::configure_signers` | `(fleet_id, owner, threshold)` |
+| `untracked_balance_swept` | `escrow_contract::sweep_untracked_balance` | `(token, untracked_balance, recipient)` |
+| `volume_tiers_updated` | `escrow_contract::set_volume_tiers` | `(admin, tiers.len())` |
+| `dispute_force_resolved` | `dispute_resolution_contract::force_resolve_dispute` | `(delivery_id)` |
+| `dispute_penalty_updated` | `dispute_resolution_contract::set_dispute_reputation_penalty` | `(caller, old_penalty, penalty)` |
+| `dispute_reward_updated` | `dispute_resolution_contract::set_dispute_reputation_reward` | `(caller, old_reward, reward)` |
+| `dispute_split_penalty_updated` | `dispute_resolution_contract::set_dispute_split_penalty` | `(caller, old_penalty, penalty)` |
+| `dispute_time_limit_updated` | `dispute_resolution_contract::update_dispute_time_limit` | `(caller, old_limit, new_limit)` |
+| `fleet_deactivated` | `fleet_management_contract::deactivate_fleet` | `FleetDeactivatedEvent { fleet_id, caller }` |
+| `fleet_owner_reassigned` | `fleet_management_contract::accept_fleet_owner_reassignment` | `FleetOwnerReassignedEvent { fleet_id, admin, old_owner, new_owner }` |
+| `fleet_treasury_force_updated` | `fleet_management_contract::force_update_fleet_treasury` | `FleetTreasuryForceUpdatedEvent { fleet_id, admin, old_treasury, new_treasury }` |
+
+---
+
+## بنى الحمولة (Payload Structs)
+
+لكل موضوع حدث بنية `#[contracttype]` مقابلة. تشتق جميع البنى
+`Clone, Debug, Eq, PartialEq` وهي قابلة للتسلسل عبر XDR بواسطة Soroban SDK.
+
+### أحداث التوصيل
+
+#### `DeliveryCreatedEvent`
+يُصدَر عند إنشاء سجل توصيل جديد.
+```rust
+pub struct DeliveryCreatedEvent {
+    pub delivery_id: u64,   // معرّف التوصيل المُخصَّص
+    pub sender: Address,    // العنوان الذي أنشأ التوصيل
+}
+```
+
+#### `DriverAssignedEvent`
+يُصدَر عند تعيين سائق لتوصيلة.
+```rust
+pub struct DriverAssignedEvent {
+    pub delivery_id: u64,
+    pub driver: Address,
+}
+```
+
+#### `DeliveryConfirmedEvent`
+يُصدَر عند تأكيد المستلِم للتوصيل.
+```rust
+pub struct DeliveryConfirmedEvent {
+    pub delivery_id: u64,
+    pub recipient: Address,
+    pub timestamp: u64,     // الطابع الزمني للدفتر عند التأكيد
+}
+```
+
+#### `DeliveryDisputedEvent`
+يُصدَر عندما توضع توصيلة قيد النزاع (بواسطة delivery_contract أو escrow_contract).
+```rust
+pub struct DeliveryDisputedEvent {
+    pub delivery_id: u64,
+    pub reporter: Address,  // المرسل أو المستلم الذي رفع النزاع
+    pub timestamp: u64,
+}
+```
+
+> **ملاحظة:** يستخدم `delivery_cancelled` و`delivery_in_transit` حمولات زوجية (tuple)
+> بسيطة `(delivery_id, address)` و`(delivery_id, driver, timestamp)` على التوالي،
+> إذ لا حاجة إلى بنية منفصلة لهذه الأحداث الخفيفة.
+
+---
+
+### أحداث الضمان (Escrow)
+
+#### `EscrowFundedEvent`
+يُصدَر عند قفل أموال الضمان عند إنشاء التوصيل.
+```rust
+pub struct EscrowFundedEvent {
+    pub delivery_id: u64,
+    pub sender: Address,
+    pub token: Address,     // عقد الرمز (token) المُستخدَم للضمان
+    pub amount: i128,
+}
+```
+
+#### `EscrowReleasedEvent`
+يُصدَر عند إفراج الضمان المُقفَل إلى السائق. **يجب على جميع مُصدِري موضوع
+`escrow_released` استخدام هذه البنية.**
+
+| الدالة المُصدِرة | المسار |
+|---|---|
+| `release_escrow` | إفراج عادي بواسطة المستلم أو الإدارة من حالة `Locked` |
+| `release_holdback_escrow` | إفراج تسوية من حالة `Holdback` (مسار توصيل عادي) |
+
+```rust
+pub struct EscrowReleasedEvent {
+    pub delivery_id: u64,
+    pub driver: Address,
+    pub amount: i128,       // المبلغ الصافي بعد رسوم المنصة
+    pub platform_fee: i128,
+}
+```
+
+زوج الموضوع: `(events::escrow_released(&env),)` — عنصر واحد فقط، دون `delivery_id` في المواضيع.
+
+#### `EscrowRefundedEvent`
+يُصدَر عند استرداد الضمان إلى المرسل. **يجب على جميع مُصدِري موضوع
+`escrow_refunded` استخدام هذه البنية.**
+
+| الدالة المُصدِرة | المسار |
+|---|---|
+| `refund_escrow` | استرداد صريح بواسطة المرسل أو الإدارة |
+| `reclaim_expired_escrow` | استرداد غير مُصرَّح به (permissionless) بعد انتهاء مهلة TTL |
+
+```rust
+pub struct EscrowRefundedEvent {
+    pub delivery_id: u64,
+    pub sender: Address,
+    pub amount: i128,
+}
+```
+
+زوج الموضوع: `(events::escrow_refunded(&env),)` — عنصر واحد فقط، دون `delivery_id` في المواضيع.
+
+#### `DisputeResolvedEvent`
+يُصدَر بواسطة `escrow_contract` عندما يحل المسؤول نزاعًا (دفع كامل أو استرداد كامل).
+```rust
+pub struct DisputeResolvedEvent {
+    pub delivery_id: u64,
+    pub resolver: Address,  // عنوان المسؤول
+}
+```
+
+---
+
+### أحداث الأسطول (Fleet)
+
+#### `FleetRegisteredEvent`
+```rust
+pub struct FleetRegisteredEvent {
+    pub fleet_id: u64,
+    pub owner: Address,
+    pub treasury: Address,
+}
+```
+
+#### `FleetTreasuryUpdatedEvent`
+```rust
+pub struct FleetTreasuryUpdatedEvent {
+    pub fleet_id: u64,
+    pub owner: Address,
+    pub treasury: Address,  // عنوان الخزينة الجديد
+}
+```
+
+#### `DriverInvitedEvent`
+```rust
+pub struct DriverInvitedEvent {
+    pub fleet_id: u64,
+    pub driver: Address,
+}
+```
+
+#### `InviteAcceptedEvent`
+```rust
+pub struct InviteAcceptedEvent {
+    pub fleet_id: u64,
+    pub driver: Address,
+}
+```
+
+#### `DriverRemovedEvent`
+```rust
+pub struct DriverRemovedEvent {
+    pub fleet_id: u64,
+    pub driver: Address,
+}
+```
+
+---
+
+### أحداث حل النزاعات
+
+#### `DisputeRaisedEvent`
+يُصدَر بواسطة `dispute_resolution_contract` عند فتح حالة نزاع.
+```rust
+pub struct DisputeRaisedEvent {
+    pub delivery_id: u64,
+    pub caller: Address,
+}
+```
+
+> **ملاحظة:** يستخدم `evidence_added` حمولة زوجية (tuple) `(caller, delivery_id, evidence_hash)`
+> لأن `BytesN<32>` هو نوع من Soroban SDK غير عملي تضمينه في بنية `shared_types`
+> (التي تستخدم `#![no_std]` ويجب أن تتجنب الاقتران العميق بأنواع الـSDK في تعريفات
+> الحمولة). لا يزال الموضوع يستخدم الدالة المساعدة المشتركة `events::evidence_added(&env)`.
+
+#### `DisputeResolvedRefundEvent`
+يُصدَر عند حل النزاع لصالح المرسل (استرداد).
+```rust
+pub struct DisputeResolvedRefundEvent {
+    pub delivery_id: u64,
+    pub caller: Address,    // المسؤول الذي حل النزاع
+    pub driver: Address,    // السائق المُعاقَب
+    pub penalty: u32,       // نقاط السمعة المخصومة
+}
+```
+
+#### `DisputeResolvedSplitEvent`
+يُصدَر عند حل النزاع بدفع مُقسَّم.
+```rust
+pub struct DisputeResolvedSplitEvent {
+    pub delivery_id: u64,
+    pub caller: Address,
+}
+```
+
+#### `DisputeResolvedPayoutEvent`
+يُصدَر عند حل النزاع لصالح السائق (دفع كامل).
+```rust
+pub struct DisputeResolvedPayoutEvent {
+    pub delivery_id: u64,
+    pub caller: Address,
+}
+```
+
+---
+
+### أحداث الهوية والسمعة
+
+#### `DriverRegisteredEvent`
+```rust
+pub struct DriverRegisteredEvent {
+    pub driver: Address,
+}
+```
+
+#### `UserRegisteredEvent`
+```rust
+pub struct UserRegisteredEvent {
+    pub user: Address,
+}
+```
+
+#### `KycStatusUpdatedEvent`
+```rust
+pub struct KycStatusUpdatedEvent {
+    pub driver: Address,
+    pub kyc_verified: bool,
+}
+```
+
+#### `ReputationIncreasedEvent`
+```rust
+pub struct ReputationIncreasedEvent {
+    pub driver: Address,
+    pub delivery_id: u64,
+    pub points: u32,
+}
+```
+
+#### `ReputationDecreasedEvent`
+```rust
+pub struct ReputationDecreasedEvent {
+    pub driver: Address,
+    pub points: u32,
+}
+```
+
+---
+
+## نمط الاستخدام
+
+يجب على كل عقد يُصدر أحداثًا أن:
+
+1. يستورد `shared_types::events` وبنية الحمولة ذات الصلة:
+   ```rust
+   use shared_types::{events, DeliveryCreatedEvent};
+   ```
+
+2. ينشر بالدالة المساعدة للموضوع والحمولة المُصنَّفة:
+   ```rust
+   env.events().publish(
+       (events::delivery_created(&env),),
+       DeliveryCreatedEvent {
+           delivery_id: delivery_id.value(),
+           sender,
+       },
+   );
+   ```
+
+**لا** تستخدم `Symbol::new(env, "delivery_created")` المضمَّن في موضوع حدث. ذلك
+الاستدعاء ينتمي فقط داخل `shared_types::events`.
+
+### قاعدة عدد عناصر الموضوع (Topic arity rule)
+
+يجب أن يكون زوج الموضوع لكل موضوع حدث مُسمّى **زوجًا أحادي العنصر** —
+`(events::topic_name(&env),)`. **لا** تُضف `delivery_id` أو أي قيمة أخرى كعنصر
+موضوع ثانٍ لإنشاء تصفية خاصة بكل توصيل؛ فذلك يُغيّر عدد عناصر الموضوع ويكسر
+المستهلكين الذين يُفكّكون (decode) الحمولة كبنية مُصنَّفة.
+
+إذا كانت تصفية المواضيع الخاصة بكل توصيل مطلوبة مستقبلًا، يجب تغيير جميع
+مُصدِري ذلك الموضوع معًا بحيث يبقى الشكل موحَّدًا، ويجب تحديث هذا المستند
+ليعكس التخطيط القانوني الجديد.
+
+### قاعدة اتساق الشكل (Shape consistency rule)
+
+عندما تُصدر عدة دوال نفس الموضوع، **يجب عليها جميعًا استخدام نفس بنية الحمولة
+المُصنَّفة.** لا يُسمح باستخدام زوج بسيط (bare tuple) للمواضيع التي لها بنية
+`#[contracttype]` مقابلة في `shared_types`. تنطبق هذه القاعدة على جميع مسارات
+الشفرة — بما في ذلك المُصدِرون النادرون و"المسار العادي" على حدٍّ سواء.
+
+---
+
+## إضافة أحداث جديدة
+
+1. أضف دالة مساعدة للموضوع إلى `shared_types::events`:
+   ```rust
+   pub fn my_new_event(env: &Env) -> Symbol {
+       Symbol::new(env, "my_new_event")
+   }
+   ```
+
+2. أضف بنية حمولة في `shared_types`:
+   ```rust
+   #[contracttype]
+   #[derive(Clone, Debug, Eq, PartialEq)]
+   pub struct MyNewEvent {
+       pub field: u64,
+   }
+   ```
+
+3. استخدمهما في العقد:
+   ```rust
+   use shared_types::{events, MyNewEvent};
+   // ...
+   env.events().publish(
+       (events::my_new_event(&env),),
+       MyNewEvent { field: value },
+   );
+   ```
+
+4. حدّث هذا المستند.
+
+---
+
+## الفهرسة خارج السلسلة (Off-chain Indexing)
+
+يجب على المستهلكين خارج السلسلة (الواجهة الخلفية، التحليلات) الاشتراك في رموز
+هذه المواضيع. ولأن جميع سلاسل المواضيع مركزية هنا، فإن إعادة تسمية حدث تتطلب
+تغييرًا واحدًا فقط في `shared_types::events` — وفي هذا المستند — لا بحثًا (grep)
+عبر جميع العقود.
+
+تُصدَر الأحداث إلى دفتر أستاذ Stellar ويمكن استرجاعها عبر نقطة نهاية
+Soroban RPC الخاصة بـ`getEvents`، بالتصفية حسب `contractId` و`topic`.

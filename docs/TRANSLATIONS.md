@@ -29,6 +29,10 @@ This document outlines the available translations of FaniLab documentation.
 - [PERFORMANCE.md](es/PERFORMANCE.md) - Guía de Optimización del Rendimiento
 - [SDK_DEPENDENCY_POLICY.md](es/SDK_DEPENDENCY_POLICY.md) - Política de Dependencias del SDK de TypeScript
 - [TESTING.md](es/TESTING.md) - Pruebas
+- [DEPLOYMENT.md](es/DEPLOYMENT.md) - Despliegue
+- [ERROR_CODES.md](es/ERROR_CODES.md) - Referencia de Códigos de Error
+- [GOVERNANCE.md](es/GOVERNANCE.md) - Modelo de Gobernanza
+- [MIGRATION_GUIDE.md](es/MIGRATION_GUIDE.md) - Guía de Migración de Contratos
 - Contributions welcome for additional translations
 
 ## Directory Structure
@@ -49,6 +53,10 @@ docs/
     ├── README.md         # Spanish translation
     ├── CONTRIBUTING.md   # Spanish translation
     ├── API.md            # Spanish translation
+    ├── DEPLOYMENT.md     # Spanish translation
+    ├── ERROR_CODES.md    # Spanish translation
+    ├── GOVERNANCE.md     # Spanish translation
+    ├── MIGRATION_GUIDE.md # Spanish translation
     ├── MONITORING.md     # Spanish translation
     ├── PERFORMANCE.md    # Spanish translation
     ├── SDK_DEPENDENCY_POLICY.md # Spanish translation

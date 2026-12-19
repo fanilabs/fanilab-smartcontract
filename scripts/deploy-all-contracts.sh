@@ -1,7 +1,15 @@
 #!/bin/bash
 
 # FaniLab Smart Contracts - Complete Deployment Script
-# Usage: ./deploy-all-contracts.sh [testnet|mainnet] [--confirm-mainnet]
+# Usage: ./deploy-all-contracts.sh [testnet|mainnet|<local-network>] [--confirm-mainnet]
+#
+# The network argument is passed straight through to the Stellar CLI, so it may
+# be any network name configured in the Stellar CLI (e.g. `stellar network ls`),
+# including a local network such as `local` that points at a local RPC endpoint.
+# For local-network development, the deployer identity must be funded on that
+# local network (see docs/DEPLOYMENT.md) and the run writes its own
+# contract-ids-<network>.json manifest, so use a distinct local network name
+# (e.g. `local`) rather than overwriting the public testnet manifests.
 #
 # Configuration file precedence (highest to lowest):
 #   1. Explicit path via --config <path> flag
@@ -58,6 +66,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Network name: defaults to the public testnet. Any Stellar CLI network name is
+# accepted, including a locally configured network (e.g. `local`) backed by a
+# local RPC endpoint. Local runs should use a local-only network name so their
+# manifests (contract-ids-<network>.json) never touch public testnet manifests.
 NETWORK=${POSITIONAL[0]:-testnet}
 # Name of the Stellar CLI identity every deploy/initialize script signs with.
 # Overridable, but the default must match the identity provisioned by
@@ -155,6 +167,8 @@ if ! stellar keys address "$DEPLOYER_IDENTITY" &> /dev/null; then
     echo "       stellar keys generate $DEPLOYER_IDENTITY --network $NETWORK"
     echo "     or import an existing key with"
     echo "       stellar keys add $DEPLOYER_IDENTITY --secret-key"
+    echo "     For a local network, fund the identity on the local network (e.g."
+    echo "     via the local friendbot or a genesis account) before deploying."
     exit 1
 fi
 
@@ -178,6 +192,8 @@ if [ -z "$DEPLOYER_BALANCE_STROOPS" ]; then
     echo "${RED}❌ Deployer account '$DEPLOYER_ADDRESS' is not funded on $NETWORK.${NC}"
     echo "   Fund it before deploying (e.g. via friendbot on testnet):"
     echo "     curl \"https://friendbot.stellar.org?addr=$DEPLOYER_ADDRESS\""
+    echo "   On a local network, fund it from the local friendbot or a genesis"
+    echo "   account instead of the public testnet friendbot."
     exit 1
 fi
 
@@ -448,4 +464,8 @@ echo ""
 echo "${BLUE}Next steps:${NC}"
 echo "1. Initialize contracts: ./scripts/initialize-contract.sh $NETWORK"
 echo "2. Verify deployment: ./scripts/verify-deployment.sh $NETWORK"
+echo ""
+echo "Local-network note: manifests are written per network name"
+echo "(contract-ids-$NETWORK.json). Use a local-only network name (e.g. 'local')"
+echo "so local runs never overwrite the public testnet manifests."
 echo ""

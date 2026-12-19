@@ -66,6 +66,10 @@ This document outlines the available translations of FaniLab documentation.
 - [TESTING.md](ar/TESTING.md) - العربية
 - [SDK_DEPENDENCY_POLICY.md](ar/SDK_DEPENDENCY_POLICY.md) - العربية
 - [architecture/event-system.md](ar/architecture/event-system.md) - العربية
+- [TRANSLATIONS.md](ar/TRANSLATIONS.md) - العربية
+- [Smart Contract Architecture](ar/architecture/smart-contract-architecture.md) - العربية
+- [Escrow Design](ar/contract-design/escrow-design.md) - العربية
+- [Delivery Protocol](ar/protocol/delivery-protocol.md) - العربية
 - Contributions welcome for additional translations
 
 ## Directory Structure
@@ -122,8 +126,14 @@ docs/
 │   ├── UPGRADE_GUIDE.md             # Arabic translation
 │   ├── TESTING.md                   # Arabic translation
 │   ├── SDK_DEPENDENCY_POLICY.md     # Arabic translation
+│   ├── TRANSLATIONS.md              # Arabic translation of this file
 │   ├── architecture/
-│   │   └── event-system.md          # Arabic translation
+│   │   ├── event-system.md          # Arabic translation
+│   │   └── smart-contract-architecture.md   # Arabic translation
+│   ├── contract-design/
+│   │   └── escrow-design.md                 # Arabic translation
+│   ├── protocol/
+│   │   └── delivery-protocol.md             # Arabic translation
 │   └── sdk/
 │       └── typescript/
 │           └── README.md  # Arabic translation of sdk/typescript/README.md
@@ -187,6 +197,7 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **Swahili**: [Soma kwa Kiswahili](sw/README.md)
 - **Arabic**: [اقرأ بالعربية](ar/README.md)
 - **Arabic (upgrade guide)**: [اقرأ دليل الترقية بالعربية](ar/UPGRADE_GUIDE.md)
+- **Arabic (translations guide)**: [قراءة بالعربية](ar/TRANSLATIONS.md)
 - **Spanish**: [Leer en Español](es/README.md)
 - **Spanish (translation guide)**: [Leer la guía de traducciones en Español](es/TRANSLATIONS.md)
 - **Simplified Chinese**: [阅读简体中文文档](zh-Hans/TESTING.md)

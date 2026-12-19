@@ -33,6 +33,10 @@ This document outlines the available translations of FaniLab documentation.
 - [ERROR_CODES.md](es/ERROR_CODES.md) - Referencia de Códigos de Error
 - [GOVERNANCE.md](es/GOVERNANCE.md) - Modelo de Gobernanza
 - [MIGRATION_GUIDE.md](es/MIGRATION_GUIDE.md) - Guía de Migración de Contratos
+- [UPGRADE_GUIDE.md](es/UPGRADE_GUIDE.md) - Guía de Actualización de Contratos
+- [architecture/event-system.md](es/architecture/event-system.md) - Sistema de Eventos Centralizado de FaniLab
+- [architecture/smart-contract-architecture.md](es/architecture/smart-contract-architecture.md) - Arquitectura de Contratos Inteligentes de FaniLab
+- [contract-design/escrow-design.md](es/contract-design/escrow-design.md) - Diseño del Contrato de Depósito en Garantía
 - Contributions welcome for additional translations
 
 ## Directory Structure
@@ -61,6 +65,12 @@ docs/
     ├── PERFORMANCE.md    # Spanish translation
     ├── SDK_DEPENDENCY_POLICY.md # Spanish translation
     ├── TESTING.md        # Spanish translation
+    ├── UPGRADE_GUIDE.md  # Spanish translation
+    ├── architecture/
+    │   ├── event-system.md
+    │   └── smart-contract-architecture.md
+    ├── contract-design/
+    │   └── escrow-design.md
     └── sdk/
         └── typescript/
             └── README.md # Spanish translation

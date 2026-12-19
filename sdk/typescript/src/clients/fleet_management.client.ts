@@ -102,6 +102,22 @@ export class FleetManagementClient {
     return decodeFleet(await this.invoker.call('get_fleet', [u64(fleetId)], options));
   }
 
+  /**
+   * Non-panicking existence check for a fleet (Issue #837).
+   *
+   * Calls the on-chain `has_fleet` read getter, which requires no
+   * authorization and performs no state mutation. Returns `false` for unknown
+   * fleet IDs and `true` for both active and inactive existing fleets.
+   *
+   * Use this to distinguish an existing fleet with an empty roster from a
+   * nonexistent fleet: `getFleetRoster` returns an empty list for both, while
+   * `hasFleet` returns `true` only for the former.
+   */
+  async hasFleet(fleetId: bigint, options?: ContractInvokeOptions): Promise<boolean> {
+    const result = await this.invoker.call('has_fleet', [u64(fleetId)], options);
+    return Boolean(result);
+  }
+
   async deactivateFleet(params: FleetManagementTypes.DeactivateFleetParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('deactivate_fleet', [address(params.caller), u64(params.fleetId)], options);
   }
@@ -174,7 +190,21 @@ export class FleetManagementClient {
     return decodeDriverFleetStatus(result);
   }
 
-  async getFleetRoster(params: FleetManagementTypes.GetFleetRosterParams, options?: ContractInvokeOptions): Promise<string[]> {
+  /**
+   * Read a page of a fleet's roster along with the roster generation that
+   * page was produced from (Issue #836).
+   *
+   * Removing a driver swaps the last roster member into the vacated slot, so
+   * paging while membership changes can miss or repeat drivers. Callers
+   * enumerating multiple pages MUST compare `generation` across pages and,
+   * when it changes, discard the pages read so far and restart enumeration
+   * from `offset = 0`.
+   *
+   * Note that an empty `drivers` list is returned both for an existing fleet
+   * with no drivers and for an unknown fleet; use `hasFleet` to tell them
+   * apart.
+   */
+  async getFleetRoster(params: FleetManagementTypes.GetFleetRosterParams, options?: ContractInvokeOptions): Promise<FleetManagementTypes.FleetRosterPage> {
     const offset = params.offset ?? 0;
     const limit = params.limit ?? DEFAULT_ROSTER_PAGE_SIZE;
     const result = await this.invoker.call(
@@ -182,7 +212,19 @@ export class FleetManagementClient {
       [u64(params.fleetId), u32(offset), u32(limit)],
       options
     );
-    return (result as unknown[]).map((value) => String(value));
+    return decodeRosterPage(result);
+  }
+
+  /**
+   * Return the current roster generation for a fleet (Issue #836).
+   *
+   * The generation is incremented on every membership change. Compare it
+   * across page reads and restart enumeration from `offset = 0` whenever it
+   * changes.
+   */
+  async getRosterGeneration(fleetId: bigint, options?: ContractInvokeOptions): Promise<bigint> {
+    const result = await this.invoker.call('get_roster_generation', [u64(fleetId)], options);
+    return BigInt(String(result));
   }
 
   async configureSigners(params: FleetManagementTypes.ConfigureSignersParams, options?: ContractInvokeOptions): Promise<void> {
@@ -216,4 +258,24 @@ function decodePendingTreasury(value: unknown): PendingTreasuryChange {
     treasury: String(change.treasury),
     activatesAt: BigInt(String(change.activates_at)),
   };
+}
+
+/**
+ * Decode the `get_fleet_roster` result into a typed `FleetRosterPage`.
+ *
+ * Accepts both the tuple form `[drivers, generation]` returned by Soroban and
+ * the object form `{ drivers, generation }`, normalizing the generation to a
+ * `bigint` (defaulting to `0n` when absent).
+ */
+function decodeRosterPage(value: unknown): FleetManagementTypes.FleetRosterPage {
+  if (Array.isArray(value)) {
+    const drivers = ((value[0] as unknown[]) ?? []).map((entry) => String(entry));
+    const generation = value.length > 1 && value[1] != null ? BigInt(String(value[1])) : 0n;
+    return { drivers, generation };
+  }
+
+  const page = (value ?? {}) as Record<string, unknown>;
+  const drivers = ((page.drivers as unknown[]) ?? []).map((entry) => String(entry));
+  const generation = page.generation != null ? BigInt(String(page.generation)) : 0n;
+  return { drivers, generation };
 }

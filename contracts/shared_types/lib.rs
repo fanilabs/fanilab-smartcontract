@@ -752,6 +752,16 @@ pub struct KycStatusUpdatedEvent {
     pub kyc_verified: bool,
 }
 
+/// Emitted when a driver's reputation score is increased.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* adjustment (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the ceiling. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationIncreasedEvent {
@@ -759,27 +769,67 @@ pub struct ReputationIncreasedEvent {
     pub driver: Address,
     /// Delivery identifier that triggered the change.
     pub delivery_id: u64,
-    /// Points added to the driver's reputation score.
+    /// Requested points added to the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping.
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
 
+/// Emitted when a driver's reputation score is decreased.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* deduction (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the floor. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationDecreasedEvent {
     /// Driver address whose reputation was decreased.
     pub driver: Address,
-    /// Points deducted from the driver's reputation score.
+    /// Requested points deducted from the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping
+    /// (zero or negative).
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
 
+/// Emitted when a driver receives a flat reputation award.
+///
+/// # Compatibility
+/// `points` is retained for backward compatibility and always carries the
+/// *requested* award (pre-clamp). Because reputation mutations clamp the
+/// stored score to the allowed range, `points` alone cannot describe the
+/// actual state change at the ceiling. Consumers that need to reconstruct
+/// scores from events must use `applied_delta`, `previous_score`, and
+/// `new_score`, which describe the clamped transition and always satisfy
+/// `previous_score as i64 + applied_delta as i64 == new_score as i64`.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationAwardedEvent {
     /// Driver address that received a flat reputation award.
     pub driver: Address,
-    /// Points added to the driver's reputation score (post-cap value may be lower).
+    /// Requested points added to the driver's reputation score (pre-clamp).
     pub points: u32,
+    /// Actual signed change applied to the stored score after clamping.
+    pub applied_delta: i32,
+    /// Driver's reputation score before the mutation.
+    pub previous_score: u32,
+    /// Driver's reputation score after the mutation.
+    pub new_score: u32,
 }
+=======
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1050,6 +1100,19 @@ impl CargoDescriptor {
     }
 }
 
+/// On-chain delivery metadata.
+///
+/// **Visibility:** every field of this struct is written to the contract's
+/// persistent storage and is therefore publicly inspectable by anyone reading
+/// the ledger (and by any indexer consuming emitted events). Nothing here is
+/// confidential. Callers must store only non-sensitive references — for
+/// example a coarse region code or an opaque off-chain record ID — and keep
+/// detailed addresses, contact details, and precise locations in their own
+/// off-chain systems.
+///
+/// **Deletion:** removing or deleting local application data does not erase
+/// historical ledger data. Values written here (and the events that reference
+/// them) remain part of the chain's history and cannot be retracted.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeliveryMetadata {
@@ -1059,10 +1122,23 @@ pub struct DeliveryMetadata {
     /// (rather than removed) so a `DeliveryMetadata` read back from storage
     /// is self-describing without a second lookup.
     pub delivery_id: u64,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub origin: String,
+    /// Publicly inspectable on-chain value. Store a non-sensitive reference
+    /// (e.g. a region code or off-chain record ID), never a full street
+    /// address or other confidential location detail.
     pub destination: String,
+    /// Publicly inspectable on-chain cargo summary. Keep detailed or
+    /// identifying cargo information off chain and reference it by ID.
     pub cargo_description: CargoDescriptor,
+    /// Publicly inspectable ledger timestamp of metadata creation. Persists
+    /// in ledger history even if local application data is later deleted.
     pub created_at: u64,
+    /// Publicly inspectable ledger timestamp for the estimated delivery.
+    /// Persists in ledger history even if local application data is later
+    /// deleted.
     pub estimated_delivery: u64,
 }
 
@@ -1073,7 +1149,8 @@ mod test {
         DeliveryCreatedEvent, DeliveryDisputedEvent, DeliveryId, DeliveryMetadata, DeliveryRecord,
         DeliveryStatus, DriverAssignedEvent, DriverProfile, DriverStatus, EscrowFundedEvent,
         EscrowRecord, EscrowRefundedEvent, EscrowReleasedEvent, EscrowState, FaniLabError,
-        ProtocolConfig, StorageKey, UserProfile,
+        ProtocolConfig, ReputationAwardedEvent, ReputationDecreasedEvent,
+        ReputationIncreasedEvent, StorageKey, UserProfile,
     };
     use soroban_sdk::{contract, testutils::Address as _, Address, Env, String, Symbol};
 
@@ -1323,6 +1400,77 @@ mod test {
         assert_eq!(event.delivery_id, 7);
         assert_eq!(event.sender, sender);
         assert_eq!(event.amount, 700);
+    }
+
+    #[test]
+    fn reputation_increased_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationIncreasedEvent {
+            driver: driver.clone(),
+            delivery_id: 11,
+            points: 10,
+            applied_delta: 4,
+            previous_score: 96,
+            new_score: 100,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.delivery_id, 11);
+        assert_eq!(event.points, 10);
+        assert_eq!(event.applied_delta, 4);
+        assert_eq!(event.previous_score, 96);
+        assert_eq!(event.new_score, 100);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
+    }
+
+    #[test]
+    fn reputation_decreased_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationDecreasedEvent {
+            driver: driver.clone(),
+            points: 25,
+            applied_delta: -3,
+            previous_score: 3,
+            new_score: 0,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.points, 25);
+        assert_eq!(event.applied_delta, -3);
+        assert_eq!(event.previous_score, 3);
+        assert_eq!(event.new_score, 0);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
+    }
+
+    #[test]
+    fn reputation_awarded_event_preserves_fields() {
+        let env = Env::default();
+        let driver = Address::generate(&env);
+        let event = ReputationAwardedEvent {
+            driver: driver.clone(),
+            points: 50,
+            applied_delta: 0,
+            previous_score: 100,
+            new_score: 100,
+        };
+
+        assert_eq!(event.driver, driver);
+        assert_eq!(event.points, 50);
+        assert_eq!(event.applied_delta, 0);
+        assert_eq!(event.previous_score, 100);
+        assert_eq!(event.new_score, 100);
+        assert_eq!(
+            event.previous_score as i64 + event.applied_delta as i64,
+            event.new_score as i64
+        );
     }
 
     #[test]

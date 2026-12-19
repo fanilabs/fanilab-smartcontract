@@ -32,6 +32,16 @@ pub const MAX_ROSTER_PAGE_SIZE: u32 = 100;
 /// leaving ample room for realistic multisig setups.
 pub const MAX_SIGNERS_PER_FLEET: u32 = 20;
 
+/// Maximum number of co-signers a caller may submit to a signer-gated call
+/// (Issue #835).
+///
+/// `require_signer_threshold` iterates the submitted `co_signers` vector, so
+/// an unbounded argument would let a caller force arbitrary amounts of work
+/// (and authorization requests) with duplicates or nonmember addresses. The
+/// bound is at least `MAX_SIGNERS_PER_FLEET` so every valid configured quorum
+/// remains representable.
+pub const MAX_CO_SIGNERS: u32 = MAX_SIGNERS_PER_FLEET;
+
 /// Minimum delay between proposing a fleet treasury change and it becoming
 /// eligible for confirmation, giving active drivers advance notice before
 /// their future payouts are redirected (Issue #70).
@@ -118,6 +128,13 @@ fn require_signer_threshold(
     caller: &Address,
     co_signers: &soroban_sdk::Vec<Address>,
 ) {
+    // Issue #835: bound the submitted co-signer list before iterating it or
+    // requesting any authorization, so duplicates and nonmember addresses
+    // cannot drive unbounded work.
+    if co_signers.len() > MAX_CO_SIGNERS {
+        panic_with_error!(env, FleetError::InvalidConfiguration);
+    }
+
     let mut counted: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(env);
     let mut authorized_signer_count = 0u32;
 
@@ -228,6 +245,10 @@ pub enum DataKey {
     DriverInviteExpiry(u64, Address),
     /// Persistent key — one active roster entry, keyed by fleet and index.
     FleetRoster(u64, u32),
+    /// Persistent key — monotonically incrementing roster generation for a
+    /// fleet. Bumped on every membership mutation so paged roster reads can
+    /// detect that the roster changed between pages (Issue #836).
+    RosterGeneration(u64),
     /// Persistent key — pending, not-yet-confirmed treasury change for a fleet.
     PendingTreasury(u64),
     /// Persistent key — pending admin-proposed owner reassignment for a fleet.
@@ -259,6 +280,39 @@ pub struct PendingFleetOwnerReassignment {
 pub struct PendingDriverInvite {
     pub invited_at: u64,
     pub expires_at: u64,
+}
+
+/// One page of a fleet's active driver roster, tagged with the roster
+/// generation it was read at (Issue #836).
+///
+/// Clients paging through the roster MUST compare `generation` across pages
+/// and restart enumeration from `offset = 0` when it changes, because
+/// membership mutations (notably driver removal, which swaps the last member
+/// into the vacated slot) can otherwise cause drivers to be missed or
+/// repeated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RosterPage {
+    pub generation: u64,
+    pub drivers: soroban_sdk::Vec<Address>,
+}
+
+fn get_roster_generation_value(env: &Env, fleet_id: u64) -> u64 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::RosterGeneration(fleet_id))
+        .unwrap_or(0u64)
+}
+
+fn bump_roster_generation(env: &Env, fleet_id: u64) {
+    let key = DataKey::RosterGeneration(fleet_id);
+    let next = get_roster_generation_value(env, fleet_id).saturating_add(1);
+    env.storage().persistent().set(&key, &next);
+    env.storage().persistent().extend_ttl(
+        &key,
+        ttl::LEDGER_TTL_THRESHOLD,
+        ttl::LEDGER_TTL_EXTEND_TO,
+    );
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -503,6 +557,18 @@ impl FleetManagementContract {
             .persistent()
             .get(&DataKey::Fleet(fleet_id))
             .unwrap_or_else(|| panic_with_error!(&env, FleetError::FleetNotFound))
+    }
+
+    /// Return whether a fleet with `fleet_id` exists (Issue #837).
+    ///
+    /// This is a pure storage existence check: it requires no authorization
+    /// and performs no state mutation.  Returns `true` for any stored fleet
+    /// record — active or deactivated — and `false` for unknown ids.  Unlike
+    /// `get_fleet`, it never panics, and unlike `get_fleet_roster` it lets
+    /// callers distinguish an existing fleet with an empty roster from a
+    /// nonexistent fleet.
+    pub fn has_fleet(env: Env, fleet_id: u64) -> bool {
+        env.storage().persistent().has(&DataKey::Fleet(fleet_id))
     }
 
     // ── Issue #108 — deactivate_fleet ─────────────────────────────────────────
@@ -1225,6 +1291,10 @@ impl FleetManagementContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Membership changed: bump the roster generation so paged readers can
+        // detect that their snapshot is stale (Issue #836).
+        bump_roster_generation(&env, fleet_id);
+
         // Add the driver as one indexed roster entry. The previous active
         // count is the next free roster index.
         let roster_key = DataKey::FleetRoster(fleet_id, profile.total_active_drivers - 1);
@@ -1337,6 +1407,10 @@ impl FleetManagementContract {
         env.storage()
             .persistent()
             .remove(&DataKey::DriverInviteExpiry(fleet_id, driver.clone()));
+
+        // Membership changed: bump the roster generation so paged readers can
+        // detect that their snapshot is stale (Issue #836).
+        bump_roster_generation(&env, fleet_id);
 
         // Remove the driver from the indexed roster and compact the remaining
         // entries so enumeration stays contiguous without rewriting one large value.
@@ -1462,12 +1536,26 @@ impl FleetManagementContract {
     /// The returned page is clamped to the fleet's actual active driver count.
     /// Returns an empty Vec if no drivers are active in the fleet or if
     /// `offset` is past the end of the roster.
+    ///
+    /// # Consistency across pages (Issue #836)
+    ///
+    /// Removing a driver compacts the roster by swapping the last member into
+    /// the vacated slot, so a client paging through the roster while
+    /// membership changes can miss or repeat drivers.  Every membership
+    /// mutation (`add_driver_to_fleet`, `accept_fleet_invite`,
+    /// `remove_driver_from_fleet`, `cancel_invite`) increments the fleet's
+    /// roster generation, which is returned alongside the page.
+    ///
+    /// Clients MUST compare the returned generation across pages and, when it
+    /// changes, discard the pages collected so far and restart enumeration
+    /// from `offset = 0`.  The generation can also be read on its own via
+    /// [`Self::get_roster_generation`].
     pub fn get_fleet_roster(
         env: Env,
         fleet_id: u64,
         offset: u32,
         limit: u32,
-    ) -> soroban_sdk::Vec<Address> {
+    ) -> RosterPage {
         let mut roster = soroban_sdk::Vec::new(&env);
         let active_count = env
             .storage()
@@ -1490,7 +1578,20 @@ impl FleetManagementContract {
                 roster.push_back(driver);
             }
         }
-        roster
+        RosterPage {
+            generation: get_roster_generation_value(&env, fleet_id),
+            drivers: roster,
+        }
+    }
+
+    /// Return the current roster generation for a fleet (Issue #836).
+    ///
+    /// The generation starts at 0 and is incremented on every membership
+    /// mutation.  Clients paging through [`Self::get_fleet_roster`] must
+    /// compare the generation across pages and restart enumeration from
+    /// `offset = 0` whenever it changes.
+    pub fn get_roster_generation(env: Env, fleet_id: u64) -> u64 {
+        get_roster_generation_value(&env, fleet_id)
     }
 
     /// Configure multi-signature requirements for a fleet.

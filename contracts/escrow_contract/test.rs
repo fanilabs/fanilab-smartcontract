@@ -5372,6 +5372,63 @@ fn fixture_escrow_refunded_event_xdr() {
     print_event_fixture_xdr(&env, "escrow_refunded.json");
 }
 
+// ── Issue #938: escrow_funded SDK event compatibility fixture ─────────────
+//
+// Exercises the real `create_escrow` emission path with deterministic inputs
+// and prints the emitted event's topics/data as base64 Stellar XDR, to be
+// captured into `sdk/typescript/fixtures/events/escrow_funded.json`. See
+// that fixture directory's README for the full regeneration procedure; in
+// short:
+//   cargo test -p escrow_contract --lib fixture_escrow_funded_event_xdr -- --nocapture
+
+/// Issue #938 — `create_escrow` emits `escrow_funded` as
+/// `shared_types::EscrowFundedEvent { delivery_id, sender, token, amount }`.
+/// Deterministic inputs: delivery_id=42, amount=500, a freshly minted sender
+/// and a registered asset token — the simplest real path into this event.
+#[test]
+fn fixture_escrow_funded_event_xdr() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    const AMOUNT: i128 = 500;
+    const DELIVERY_ID: u64 = 42;
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, AMOUNT);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        shared_types::EscrowStatus::Locked
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "escrow_funded"));
+    let decoded: shared_types::EscrowFundedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, DELIVERY_ID);
+    assert_eq!(decoded.sender, sender);
+    assert_eq!(decoded.token, token);
+    assert_eq!(decoded.amount, AMOUNT);
+
+    print_event_fixture_xdr(&env, "escrow_funded.json");
+}
+
 /// `release_escrow` and `release_holdback_escrow` must produce the same
 /// on-chain outcome for the same escrow data, confirming their
 /// `EscrowReleasedEvent` payloads are structurally equivalent.

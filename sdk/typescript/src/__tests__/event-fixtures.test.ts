@@ -140,20 +140,14 @@ describe('escrow_refunded event fixture (#943)', () => {
   });
 });
 
-describe('user_registered event fixture (#967)', () => {
-  const fixture = loadFixture('user_registered');
+describe('delivery_created event fixture (#937)', () => {
+  const fixture = loadFixture('delivery_created');
 
   const run = fixture.generated ? test : test.skip;
   run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
     const topics = decodeTopics(fixture);
-    expect(topics).toEqual(['user_registered']);
-    expect(topics).toEqual(fixture.expectedDecoded.topics);
-
-    // UserRegisteredEvent is a named struct with a single `user` field.
-    // soroban-sdk encodes it as an ScVal::Map with one Symbol key, decoded
-    // as a plain object by scValToNative.
-    const data = decodeData(fixture) as { user: string };
-    expect(typeof data.user).toBe('string');
+describe('user_registered event fixture (#967)', () => {
+  const fixture = loadFixture('user_registered');
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });

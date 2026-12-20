@@ -140,53 +140,49 @@ describe('escrow_refunded event fixture (#943)', () => {
   });
 });
 
-describe('kyc_status_updated event fixture (#968)', () => {
-  const fixture = loadFixture('kyc_status_updated');
+describe('delivery_created event fixture (#937)', () => {
+  const fixture = loadFixture('delivery_created');
 
   const run = fixture.generated ? test : test.skip;
   run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
     const topics = decodeTopics(fixture);
-    expect(topics).toEqual(['kyc_status_updated']);
+    expect(topics).toEqual(['delivery_created']);
     expect(topics).toEqual(fixture.expectedDecoded.topics);
 
-    // KycStatusUpdatedEvent is a named #[contracttype] struct: an ScVal::Map
-    // with Symbol keys sorted alphabetically (driver, kyc_verified), decoded
-    // as a plain JS object.
-    const data = decodeData(fixture) as { driver: string; kyc_verified: boolean };
-    expect(typeof data.driver).toBe('string');
-    expect(typeof data.kyc_verified).toBe('boolean');
+    // shared_types::DeliveryCreatedEvent is a named #[contracttype] struct
+    // with fields (delivery_id: u64, sender: Address). Both keys are already
+    // alphabetical, so the ScVal::Map encodes them in that order.
+    // scValToNative decodes the map as a plain JS object.
+    const data = decodeData(fixture) as { delivery_id: bigint; sender: string };
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.sender).toBe('string');
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });
 
-describe('reputation_increased event fixture (#969)', () => {
-  const fixture = loadFixture('reputation_increased');
+describe('escrow_funded event fixture (#938)', () => {
+  const fixture = loadFixture('escrow_funded');
 
   const run = fixture.generated ? test : test.skip;
   run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
     const topics = decodeTopics(fixture);
-    expect(topics).toEqual(['reputation_increased']);
+    expect(topics).toEqual(['escrow_funded']);
     expect(topics).toEqual(fixture.expectedDecoded.topics);
 
-    // ReputationIncreasedEvent is a named #[contracttype] struct: an
-    // ScVal::Map with Symbol keys sorted alphabetically
-    // (applied_delta, delivery_id, driver, new_score, points, previous_score),
-    // decoded as a plain JS object. applied_delta is i32 on-chain; scValToNative
-    // decodes all integer ScVal variants as bigint.
+    // shared_types::EscrowFundedEvent's fields (delivery_id, sender, token,
+    // amount) are reordered alphabetically (amount, delivery_id, sender,
+    // token) when encoded as an ScVal::Map with Symbol keys.
+    // scValToNative decodes the map as a plain JS object with those keys.
     const data = decodeData(fixture) as {
-      applied_delta: bigint;
+      amount: bigint;
       delivery_id: bigint;
-      driver: string;
-      new_score: bigint;
-      points: bigint;
-      previous_score: bigint;
+      sender: string;
+      token: string;
     };
-    expect(typeof data.applied_delta).toBe('bigint');
+    expect(typeof data.amount).toBe('bigint');
     expect(typeof data.delivery_id).toBe('bigint');
-    expect(typeof data.driver).toBe('string');
-    expect(typeof data.new_score).toBe('bigint');
-    expect(typeof data.points).toBe('bigint');
-    expect(typeof data.previous_score).toBe('bigint');
+    expect(typeof data.sender).toBe('string');
+    expect(typeof data.token).toBe('string');
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });

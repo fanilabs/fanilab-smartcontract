@@ -3206,6 +3206,29 @@ fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
     std::println!("FIXTURE_JSON_END");
 }
 
+/// Issue #937 — `create_delivery` emits `delivery_created` as
+/// `shared_types::DeliveryCreatedEvent { delivery_id, sender }`.
+/// Deterministic inputs: the first delivery created in a fresh contract
+/// (delivery_id = 1) using the standard `setup_full` fixture.
+#[test]
+fn fixture_delivery_created_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    assert_eq!(delivery_id.value(), 1);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_created"));
+    let decoded: DeliveryCreatedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.sender, shipper);
+
+    print_event_fixture_xdr(&env, "delivery_created.json");
+}
+
 /// Issue #946 — `cancel_delivery` emits `delivery_cancelled` as the tuple
 /// `(delivery_id, sender, refund_amount)`. Note this is a THREE-element
 /// tuple today (Issue #538 added `refund_amount`); the note in

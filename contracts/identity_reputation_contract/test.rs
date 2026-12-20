@@ -1572,3 +1572,106 @@ fn test_event_derived_scores_match_contract_state() {
     expected = new_score;
     assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
 }
+
+// ── Issues #968 / #969: SDK event compatibility fixture generators ──────────
+//
+// Each test below exercises the real emission path with deterministic inputs,
+// asserts the decoded Val shape (a real regression test independent of XDR
+// bytes), and prints the event's topics/data as base64 Stellar XDR between
+// machine-parseable markers for capture into the matching fixture JSON file
+// under `sdk/typescript/fixtures/events/`.
+//
+// To (re)generate a fixture's XDR bytes:
+//   cargo test -p identity_reputation_contract --lib <test_name> -- --nocapture
+// then copy the base64 strings printed between FIXTURE_JSON_BEGIN and
+// FIXTURE_JSON_END into the matching fields of the fixture file and flip
+// `generated` to `true`.  See `sdk/typescript/fixtures/events/README.md` for
+// the full format.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #968 — `update_driver_kyc_status` emits `kyc_status_updated` as
+/// `shared_types::KycStatusUpdatedEvent { driver, kyc_verified }`.
+/// Deterministic inputs: a freshly registered driver whose initial
+/// `kyc_verified` is `false`, updated to `true` by the admin.
+#[test]
+fn fixture_kyc_status_updated_event_xdr() {
+    let (env, admin, client, _, _) = setup();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert!(!client.get_driver_profile(&driver).kyc_verified);
+
+    client.update_driver_kyc_status(&admin, &driver, &true);
+    assert!(client.get_driver_profile(&driver).kyc_verified);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "kyc_status_updated"));
+    let decoded: KycStatusUpdatedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert!(decoded.kyc_verified);
+
+    print_event_fixture_xdr(&env, "kyc_status_updated.json");
+}
+
+/// Issue #969 — `increase_reputation` emits `reputation_increased` as
+/// `shared_types::ReputationIncreasedEvent { driver, delivery_id, points,
+/// applied_delta, previous_score, new_score }`.
+/// Deterministic inputs: a freshly registered driver (starting score 50),
+/// delivery_id=1, weight_grams=1000 (below the 5000 g heavy-cargo threshold),
+/// fragile=false, default ReputationConfig (base_points=5) → points=5,
+/// applied_delta=5, previous_score=50, new_score=55.
+#[test]
+fn fixture_reputation_increased_event_xdr() {
+    let (env, _, client, delivery_contract, _) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 50);
+
+    client.increase_reputation(&delivery_contract, &driver, &1u64, &1000u32, &false);
+
+    let profile = client.get_driver_profile(&driver);
+    assert_eq!(profile.reputation_score, 55);
+    assert_eq!(profile.deliveries_completed, 1);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "reputation_increased"));
+    let decoded: ReputationIncreasedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.points, 5);
+    assert_eq!(decoded.applied_delta, 5);
+    assert_eq!(decoded.previous_score, 50);
+    assert_eq!(decoded.new_score, 55);
+
+    print_event_fixture_xdr(&env, "reputation_increased.json");
+}

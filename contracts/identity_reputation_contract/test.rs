@@ -1535,6 +1535,70 @@ fn test_partial_clamp_reports_applied_delta() {
     assert_eq!(client.get_driver_profile(&driver).reputation_score, new_score);
 }
 
+// ── Issue #967: SDK event compatibility fixture ──────────────────────────────
+//
+// This test exercises the real `register_user` emission path with deterministic
+// inputs, asserts the decoded Val shape, and prints the event's topics and data
+// as base64-encoded Stellar XDR so the bytes can be captured into
+// `sdk/typescript/fixtures/events/user_registered.json`.
+//
+// To (re)generate the fixture's XDR bytes:
+//   cargo test -p identity_reputation_contract --lib fixture_user_registered_event_xdr -- --nocapture
+// then copy the base64 strings printed between FIXTURE_JSON_BEGIN /
+// FIXTURE_JSON_END into the matching fields of the fixture JSON file and flip
+// `generated` to `true`. See `sdk/typescript/fixtures/events/README.md`.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+#[cfg(test)]
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #967 — `register_user` emits `user_registered` as
+/// `UserRegisteredEvent { user }`. The event data is a named struct encoded
+/// as an `ScVal::Map` with a single `user` key, decoded as `{ user: string }`
+/// by `scValToNative`.
+#[test]
+fn fixture_user_registered_event_xdr() {
+    let (env, _, client, _, _) = setup();
+    let user = Address::generate(&env);
+
+    client.register_user(&user);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "user_registered"));
+
+    let decoded: UserRegisteredEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.user, user);
+
+    print_event_fixture_xdr(&env, "user_registered.json");
+}
+
 /// Event-derived scores stay consistent with contract state across a sequence
 /// of clamped and unclamped mutations.
 #[test]

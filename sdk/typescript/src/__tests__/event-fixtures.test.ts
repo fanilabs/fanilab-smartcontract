@@ -139,3 +139,50 @@ describe('escrow_refunded event fixture (#943)', () => {
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });
+
+describe('delivery_created event fixture (#937)', () => {
+  const fixture = loadFixture('delivery_created');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['delivery_created']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DeliveryCreatedEvent is a named #[contracttype] struct
+    // with fields (delivery_id: u64, sender: Address). Both keys are already
+    // alphabetical, so the ScVal::Map encodes them in that order.
+    // scValToNative decodes the map as a plain JS object.
+    const data = decodeData(fixture) as { delivery_id: bigint; sender: string };
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.sender).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('escrow_funded event fixture (#938)', () => {
+  const fixture = loadFixture('escrow_funded');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['escrow_funded']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::EscrowFundedEvent's fields (delivery_id, sender, token,
+    // amount) are reordered alphabetically (amount, delivery_id, sender,
+    // token) when encoded as an ScVal::Map with Symbol keys.
+    // scValToNative decodes the map as a plain JS object with those keys.
+    const data = decodeData(fixture) as {
+      amount: bigint;
+      delivery_id: bigint;
+      sender: string;
+      token: string;
+    };
+    expect(typeof data.amount).toBe('bigint');
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.sender).toBe('string');
+    expect(typeof data.token).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});

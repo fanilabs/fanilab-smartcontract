@@ -11,33 +11,12 @@
 # Mainnet safety: deploying to mainnet requires the explicit --confirm-mainnet
 # flag. Without it the script aborts before any signed transaction is built.
 #
-# Read-only escrow inspection:
-#   ./deploy-contract.sh --inspect-escrow <network> <contract_address> [--json]
-#
-#   Calls the read-only contract function `get_token(env: Env) -> Address`
-#   and prints the escrow token address for terminal use. Pass --json to emit
-#   machine-readable JSON for automation. No transaction is signed or submitted.
-#
-#   Example:
-#     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ
-#     Escrow token: GTOKEN...XYZ
-#     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ --json
-#     {"network":"testnet","contract":"CABC...XYZ","function":"get_token","token":"GTOKEN...XYZ"}
-#
-# Read-only fleet_management inspection:
-#   ./deploy-contract.sh --inspect-fleet <network> <contract_address> [--json]
-#
-#   Calls the read-only contract function
-#   `get_pending_identity_contract(env: Env) -> Option<PendingContractAddress>`
-#   and prints the pending identity contract address (or "none" when unset)
-#   for terminal use. Pass --json to emit machine-readable JSON for automation.
-#   No transaction is signed or submitted.
-#
-#   Example:
-#     $ ./deploy-contract.sh --inspect-fleet testnet CABC...XYZ
-#     Pending identity contract: GIDENT...XYZ
-#     $ ./deploy-contract.sh --inspect-fleet testnet CABC...XYZ --json
-#     {"network":"testnet","contract":"CABC...XYZ","function":"get_pending_identity_contract","pending_identity_contract":"GIDENT...XYZ"}
+INSPECT_DELIVERY=false
+INSPECT_SLIPPAGE=false
+INSPECT_ESCROW=false
+INSPECT_FLEET=false
+INSPECT_JSON=false
+JSON_OUTPUT=false
 
 set -e
 
@@ -45,6 +24,9 @@ CONFIG_FILE=""
 CONFIRM_MAINNET=false
 WASM_DIR=""
 WASM_FILE=""
+INSPECT_DELIVERY=false
+INSPECT_SLIPPAGE=false
+INSPECT_JSON=false
 INSPECT_ESCROW=false
 INSPECT_FLEET=false
 JSON_OUTPUT=false
@@ -91,6 +73,14 @@ while [ $# -gt 0 ]; do
             CONFIRM_MAINNET=true
             shift
             ;;
+        --inspect-delivery)
+            INSPECT_DELIVERY=true
+            shift
+            ;;
+        --inspect-slippage)
+            INSPECT_SLIPPAGE=true
+            shift
+            ;;
         --inspect-escrow)
             INSPECT_ESCROW=true
             shift
@@ -100,6 +90,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --json)
+            INSPECT_JSON=true
             JSON_OUTPUT=true
             shift
             ;;
@@ -297,6 +288,109 @@ if [ "$INSPECT_FLEET" = true ]; then
     exit 0
 fi
 
+# Read-only pending escrow inspection mode. Calls
+# `get_pending_escrow_contract(env: Env) -> Option<PendingContractAddress>`
+# on the given escrow contract and prints the result. Never signs or submits a
+# transaction. Requires a supported network and a contract address.
+if [ "$INSPECT_PENDING_ESCROW" = true ]; then
+    INSPECT_NETWORK=${ARGS[0]:-}
+    INSPECT_CONTRACT=${ARGS[1]:-}
+
+    validate_inspect_args --inspect-pending-escrow "$INSPECT_NETWORK" "$INSPECT_CONTRACT"
+
+    if ! INSPECT_RESULT=$(stellar contract invoke \
+        --network "$INSPECT_NETWORK" \
+        --id "$INSPECT_CONTRACT" \
+        -- \
+        get_pending_escrow_contract 2>&1); then
+        echo "${RED}❌ Failed to call get_pending_escrow_contract on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        echo "$INSPECT_RESULT" >&2
+        exit 1
+    fi
+
+    if [ "$INSPECT_JSON" = true ]; then
+        if command -v jq &> /dev/null; then
+            printf '%s\n' "$INSPECT_RESULT" | jq -c '.' 2>/dev/null || printf '%s\n' "$INSPECT_RESULT"
+        else
+            printf '%s\n' "$INSPECT_RESULT"
+        fi
+    else
+        echo "Pending escrow contract change:"
+        printf '%s\n' "$INSPECT_RESULT"
+    fi
+    exit 0
+fi
+
+# Read-only slippage tolerance inspection mode. Calls get_slippage_tolerance on
+# the escrow contract and prints the configured tolerance (basis points).
+# Never signs or submits a transaction.
+if [ "$INSPECT_SLIPPAGE" = true ]; then
+    INSPECT_NETWORK=${ARGS[0]:-}
+    INSPECT_CONTRACT=${ARGS[1]:-}
+
+    if [ -z "$INSPECT_NETWORK" ] || [ -z "$INSPECT_CONTRACT" ]; then
+        echo "${RED}❌ Usage: $0 --inspect-slippage <network> <contract_address> [--json]${NC}" >&2
+        echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
+        exit 1
+    fi
+
+    case "$INSPECT_NETWORK" in
+        */*|*\\*|*..*)
+            echo "${RED}❌ Invalid network name: '$INSPECT_NETWORK'${NC}" >&2
+            exit 1
+            ;;
+    esac
+
+    INSPECT_NETWORK_KNOWN=false
+    for n in "${SUPPORTED_NETWORKS[@]}"; do
+        if [ "$n" = "$INSPECT_NETWORK" ]; then
+            INSPECT_NETWORK_KNOWN=true
+            break
+        fi
+    done
+    if [ "$INSPECT_NETWORK_KNOWN" = false ]; then
+        echo "${RED}❌ Unsupported network: '$INSPECT_NETWORK'${NC}" >&2
+        echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
+        exit 1
+    fi
+
+    if ! command -v stellar &> /dev/null; then
+        echo "${RED}❌ Stellar CLI not found. Please install it first.${NC}" >&2
+        echo "   cargo install --locked stellar-cli" >&2
+        exit 1
+    fi
+
+    if ! INSPECT_RESULT=$(stellar contract invoke \
+        --network "$INSPECT_NETWORK" \
+        --id "$INSPECT_CONTRACT" \
+        -- \
+        get_slippage_tolerance 2>&1); then
+        echo "${RED}❌ Failed to call get_slippage_tolerance on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        echo "$INSPECT_RESULT" >&2
+        exit 1
+    fi
+
+    # The contract returns a u32; trim surrounding whitespace from CLI output.
+    SLIPPAGE_VALUE=$(printf '%s' "$INSPECT_RESULT" | tr -d '[:space:]')
+    if ! printf '%s' "$SLIPPAGE_VALUE" | grep -Eq '^[0-9]+$'; then
+        echo "${RED}❌ Unexpected get_slippage_tolerance response from $INSPECT_CONTRACT ($INSPECT_NETWORK): '$INSPECT_RESULT'${NC}" >&2
+        exit 1
+    fi
+
+    if [ "$INSPECT_JSON" = true ]; then
+        printf '{"contract":"%s","network":"%s","slippage_tolerance":%s}\n' \
+            "$INSPECT_CONTRACT" "$INSPECT_NETWORK" "$SLIPPAGE_VALUE"
+    else
+        # Basis points -> percentage (e.g. 50 bps = 0.50%).
+        SLIPPAGE_PCT=$(awk -v bps="$SLIPPAGE_VALUE" 'BEGIN { printf "%.2f", bps / 100 }')
+        echo "Slippage tolerance: $SLIPPAGE_VALUE (${SLIPPAGE_PCT}%)"
+    fi
+    exit 0
+fi
+    fi
+    exit 0
+fi
+
 if [ -z "$CONTRACT_NAME" ]; then
     echo "${RED}❌ Usage: $0 <contract_name> [network] [--config <path>] [--wasm-dir <dir> | --wasm <path>] [--confirm-mainnet]${NC}" >&2
     echo "   Valid contract names: ${CONTRACTS[*]}" >&2
@@ -309,4 +403,30 @@ fi
 if [ -n "$WASM_DIR" ] && [ -n "$WASM_FILE" ]; then
     echo "${RED}❌ --wasm-dir and --wasm are mutually exclusive.${
 
-/* … truncated 4309 chars — edit only what you need near the top … */
+# Reject path separators / traversal sequences outright. This runs before any
+# manifest path is built so invalid input never touches the filesystem.
+case "$NETWORK" in
+    */*|*\\*|*..*)
+        echo "${RED}❌ Invalid network name: '$NETWORK'${NC}" >&2
+        echo "   Network names must not contain path separators or '..'." >&2
+        echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
+        exit 1
+        ;;
+esac
+
+NETWORK_KNOWN=false
+for n in "${SUPPORTED_NETWORKS[@]}"; do
+    if [ "$n" = "$NETWORK" ]; then
+        NETWORK_KNOWN=true
+        break
+    fi
+done
+
+if [ "$NETWORK_KNOWN" = false ]; then
+    echo "${RED}❌ Unsupported network: '$NETWORK'${NC}" >&2
+    echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
+    exit 1
+fi
+
+OUTPUT_FILE="$PROJECT_ROOT/contract-ids-$NETWORK.json"
+# Shared lock guarding the manifest read-modify-write

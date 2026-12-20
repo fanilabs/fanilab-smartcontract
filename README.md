@@ -456,3 +456,9 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-954 -->
 - #954: SDK: Provide a serialized payout_routing_fallback event compatibility fixture
+
+<!-- handsoff-issue-966 -->
+- #966: SDK: Provide a serialized driver_reinstated event compatibility fixture
+
+<!-- handsoff-issue-972 -->
+- #972: SDK: Provide a serialized authorized_contract_updated event compatibility fixture

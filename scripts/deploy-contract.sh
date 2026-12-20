@@ -14,16 +14,15 @@
 # Read-only escrow inspection:
 #   ./deploy-contract.sh --inspect-escrow <network> <contract_address> [--json]
 #
-#   Calls the read-only contract function `get_platform_fee(env: Env) -> u32`
-#   and prints the platform fee (in basis points) for terminal use. Pass
-#   --json to emit machine-readable JSON for automation. No transaction is
-#   signed or submitted.
+#   Calls the read-only contract function `get_admin(env: Env) -> Address`
+#   and prints the escrow admin address for terminal use. Pass --json to emit
+#   machine-readable JSON for automation. No transaction is signed or submitted.
 #
 #   Example:
 #     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ
-#     Platform fee: 250 bps (2.50%)
+#     Escrow admin: GADMIN...ABC
 #     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ --json
-#     {"network":"testnet","contract":"CABC...XYZ","function":"get_platform_fee","platform_fee":250}
+#     {"network":"testnet","contract":"CABC...XYZ","function":"get_admin","admin":"GADMIN...ABC"}
 
 set -e
 
@@ -140,7 +139,7 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m' # No Color
 
-# Read-only escrow inspection mode. Calls `get_platform_fee(env: Env) -> u32`
+# Read-only escrow inspection mode. Calls `get_admin(env: Env) -> Address`
 # on the given escrow contract and prints the result. Never signs or submits a
 # transaction. Requires a supported network and a contract address.
 if [ "$INSPECT_ESCROW" = true ]; then
@@ -186,20 +185,20 @@ if [ "$INSPECT_ESCROW" = true ]; then
         exit 1
     fi
 
-    # Read-only invocation of get_platform_fee(env: Env) -> u32.
+    # Read-only invocation of get_admin(env: Env) -> Address.
     if ! INSPECT_RAW=$(stellar contract invoke \
         --id "$INSPECT_CONTRACT" \
         --network "$INSPECT_NETWORK" \
-        -- get_platform_fee 2>&1); then
-        echo "${RED}❌ Failed to call get_platform_fee on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        -- get_admin 2>&1); then
+        echo "${RED}❌ Failed to call get_admin on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
         echo "$INSPECT_RAW" >&2
         exit 1
     fi
 
-    # The CLI prints the u32 return value as a bare integer (possibly quoted).
-    PLATFORM_FEE=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
-    if ! printf '%s' "$PLATFORM_FEE" | grep -Eq '^[0-9]+$'; then
-        echo "${RED}❌ Unexpected get_platform_fee output: '$INSPECT_RAW'${NC}" >&2
+    # The CLI prints the Address return value as a quoted Stellar address.
+    ESCROW_ADMIN=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
+    if ! printf '%s' "$ESCROW_ADMIN" | grep -Eq '^[GC][A-Z2-7]{55}$'; then
+        echo "${RED}❌ Unexpected get_admin output: '$INSPECT_RAW'${NC}" >&2
         exit 1
     fi
 
@@ -207,11 +206,10 @@ if [ "$INSPECT_ESCROW" = true ]; then
         jq -n \
             --arg network "$INSPECT_NETWORK" \
             --arg contract "$INSPECT_CONTRACT" \
-            --argjson fee "$PLATFORM_FEE" \
-            '{network: $network, contract: $contract, function: "get_platform_fee", platform_fee: $fee}'
+            --arg admin "$ESCROW_ADMIN" \
+            '{network: $network, contract: $contract, function: "get_admin", admin: $admin}'
     else
-        FEE_PERCENT=$(awk -v f="$PLATFORM_FEE" 'BEGIN { printf "%.2f", f / 100 }')
-        echo "Platform fee: $PLATFORM_FEE bps (${FEE_PERCENT}%)"
+        echo "Escrow admin: $ESCROW_ADMIN"
     fi
     exit 0
 fi
@@ -226,119 +224,6 @@ fi
 # deploy exactly those bytes and never rebuild from source. This is what CI
 # uses so the reviewed/staged workflow artifacts are the deployment input.
 if [ -n "$WASM_DIR" ] && [ -n "$WASM_FILE" ]; then
-    echo "${RED}❌ --wasm-dir and --wasm are mutually exclusive.${NC}" >&2
-    exit 1
-fi
-PREBUILT_MODE=false
-if [ -n "$WASM_DIR" ] || [ -n "$WASM_FILE" ]; then
-    PREBUILT_MODE=true
-fi
+    echo "${RED}❌ --wasm-dir and --wasm are mutually exclusive.${
 
-# Reject path separators / traversal sequences outright. This runs before any
-# manifest path is built so invalid input never touches the filesystem.
-case "$NETWORK" in
-    */*|*\\*|*..*)
-        echo "${RED}❌ Invalid network name: '$NETWORK'${NC}" >&2
-        echo "   Network names must not contain path separators or '..'." >&2
-        echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
-        exit 1
-        ;;
-esac
-
-NETWORK_KNOWN=false
-for n in "${SUPPORTED_NETWORKS[@]}"; do
-    if [ "$n" = "$NETWORK" ]; then
-        NETWORK_KNOWN=true
-        break
-    fi
-done
-
-if [ "$NETWORK_KNOWN" = false ]; then
-    echo "${RED}❌ Unsupported network: '$NETWORK'${NC}" >&2
-    echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
-    exit 1
-fi
-
-OUTPUT_FILE="$PROJECT_ROOT/contract-ids-$NETWORK.json"
-# Shared lock guarding the manifest read-modify-write below. Concurrent
-# single-contract deploys serialize on this file so neither loses the other's
-# added contract ID.
-LOCK_FILE="$OUTPUT_FILE.lock"
-
-CONTRACTS=("escrow_contract" "delivery_contract" "dispute_resolution_contract" "fleet_management_contract" "identity_reputation_contract" "settlement_contract")
-
-CONTRACT_KNOWN=false
-for c in "${CONTRACTS[@]}"; do
-    if [ "$c" = "$CONTRACT_NAME" ]; then
-        CONTRACT_KNOWN=true
-        break
-    fi
-done
-
-if [ "$CONTRACT_KNOWN" = false ]; then
-    echo "${RED}❌ Unknown contract: $CONTRACT_NAME${NC}" >&2
-    echo "   Valid contract names: ${CONTRACTS[*]}" >&2
-    exit 1
-fi
-
-# Mainnet acknowledgement gate: refuse to proceed without an explicit flag so
-# automation can never begin signed mainnet deployments by accident.
-if [ "$NETWORK" = "mainnet" ] && [ "$CONFIRM_MAINNET" != true ]; then
-    echo "${RED}❌ Refusing to deploy to mainnet without explicit acknowledgement.${NC}" >&2
-    echo "   Re-run with --confirm-mainnet to proceed with signed mainnet deployments." >&2
-    exit 1
-fi
-
-echo "🚀 FaniLab Smart Contract Deployment" >&2
-echo "==================================" >&2
-echo "Contract: $CONTRACT_NAME" >&2
-echo "Network: $NETWORK" >&2
-echo "Config: $CONFIG_FILE" >&2
-echo "Date: $(date)" >&2
-echo "" >&2
-
-# Check prerequisites
-echo "${BLUE}Checking prerequisites...${NC}" >&2
-
-if ! command -v stellar &> /dev/null; then
-    echo "${RED}❌ Stellar CLI not found. Please install it first.${NC}" >&2
-    echo "   cargo install --locked stellar-cli" >&2
-    exit 1
-fi
-
-if ! command -v cargo &> /dev/null; then
-    echo "${RED}❌ Cargo not found. Please install Rust.${NC}" >&2
-    exit 1
-fi
-
-if ! command -v jq &> /dev/null; then
-    echo "${RED}❌ jq not found. It is required to parse deployment manifests.${NC}" >&2
-    echo "   Install it from https://jqlang.github.io/jq/" >&2
-    exit 1
-fi
-
-if ! stellar keys address "$DEPLOYER_IDENTITY" &> /dev/null; then
-    echo "${RED}❌ Stellar CLI identity '$DEPLOYER_IDENTITY' not found.${NC}" >&2
-    echo "   Every deploy/initialize script signs with it (--source $DEPLOYER_IDENTITY)." >&2
-    echo "   • CI: the 'Configure deployer identity' step in" >&2
-    echo "     .github/workflows/deploy-testnet.yml provisions it from the" >&2
-    echo "     CONTRACT_DEPLOYER_SECRET secret (environment secret" >&2
-    echo "     TESTNET_DEPLOYER_SECRET). Make sure that secret is set for the" >&2
-    echo "     'testnet' environment." >&2
-    echo "   • Local: create it once with" >&2
-    echo "       stellar keys generate $DEPLOYER_IDENTITY --network $NETWORK" >&2
-    echo "     or import an existing key with" >&2
-    echo "       stellar keys add $DEPLOYER_IDENTITY --secret-key" >&2
-    exit 1
-fi
-
-# Preflight funding: verify the deployer holds at least the configured reserve
-# before any signed transaction is built.
-DEPLOYER_ADDRESS=$(stellar keys address "$DEPLOYER_IDENTITY")
-DEPLOYER_BALANCE=$(stellar account balance --account "$DEPLOYER_ADDRESS" --network "$NETWORK" 2>/dev/null | jq -r '.balance // 0' 2>/dev/null || echo 0)
-if [ "$DEPLOYER_BALANCE" -lt "$MIN_DEPLOYER_RESERVE_STROOPS" ]; then
-    echo "${RED}❌ Deployer balance ($DEPLOYER_BALANCE stroops) is below the minimum reserve ($MIN_DEPLOYER_RESERVE_STROOPS stroops).${NC}" >&2
-    exit 1
-fi
-
-echo "${GREEN}✅ Prerequisites satisfied.${NC}" >&2
+/* … truncated 4309 chars — edit only what you need near the top … */

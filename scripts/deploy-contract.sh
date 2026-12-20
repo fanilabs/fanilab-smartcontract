@@ -14,15 +14,15 @@
 # Read-only escrow inspection:
 #   ./deploy-contract.sh --inspect-escrow <network> <contract_address> [--json]
 #
-#   Calls the read-only contract function `get_admin(env: Env) -> Address`
-#   and prints the escrow admin address for terminal use. Pass --json to emit
+#   Calls the read-only contract function `get_token(env: Env) -> Address`
+#   and prints the escrow token address for terminal use. Pass --json to emit
 #   machine-readable JSON for automation. No transaction is signed or submitted.
 #
 #   Example:
 #     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ
-#     Escrow admin: GADMIN...ABC
+#     Escrow token: GTOKEN...XYZ
 #     $ ./deploy-contract.sh --inspect-escrow testnet CABC...XYZ --json
-#     {"network":"testnet","contract":"CABC...XYZ","function":"get_admin","admin":"GADMIN...ABC"}
+#     {"network":"testnet","contract":"CABC...XYZ","function":"get_token","token":"GTOKEN...XYZ"}
 
 set -e
 
@@ -139,7 +139,7 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m' # No Color
 
-# Read-only escrow inspection mode. Calls `get_admin(env: Env) -> Address`
+# Read-only escrow inspection mode. Calls `get_token(env: Env) -> Address`
 # on the given escrow contract and prints the result. Never signs or submits a
 # transaction. Requires a supported network and a contract address.
 if [ "$INSPECT_ESCROW" = true ]; then
@@ -185,20 +185,20 @@ if [ "$INSPECT_ESCROW" = true ]; then
         exit 1
     fi
 
-    # Read-only invocation of get_admin(env: Env) -> Address.
+    # Read-only invocation of get_token(env: Env) -> Address.
     if ! INSPECT_RAW=$(stellar contract invoke \
         --id "$INSPECT_CONTRACT" \
         --network "$INSPECT_NETWORK" \
-        -- get_admin 2>&1); then
-        echo "${RED}❌ Failed to call get_admin on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        -- get_token 2>&1); then
+        echo "${RED}❌ Failed to call get_token on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
         echo "$INSPECT_RAW" >&2
         exit 1
     fi
 
     # The CLI prints the Address return value as a quoted Stellar address.
-    ESCROW_ADMIN=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
-    if ! printf '%s' "$ESCROW_ADMIN" | grep -Eq '^[GC][A-Z2-7]{55}$'; then
-        echo "${RED}❌ Unexpected get_admin output: '$INSPECT_RAW'${NC}" >&2
+    ESCROW_TOKEN=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
+    if ! printf '%s' "$ESCROW_TOKEN" | grep -Eq '^[GC][A-Z2-7]{55}$'; then
+        echo "${RED}❌ Unexpected get_token output: '$INSPECT_RAW'${NC}" >&2
         exit 1
     fi
 
@@ -206,10 +206,10 @@ if [ "$INSPECT_ESCROW" = true ]; then
         jq -n \
             --arg network "$INSPECT_NETWORK" \
             --arg contract "$INSPECT_CONTRACT" \
-            --arg admin "$ESCROW_ADMIN" \
-            '{network: $network, contract: $contract, function: "get_admin", admin: $admin}'
+            --arg token "$ESCROW_TOKEN" \
+            '{network: $network, contract: $contract, function: "get_token", token: $token}'
     else
-        echo "Escrow admin: $ESCROW_ADMIN"
+        echo "Escrow token: $ESCROW_TOKEN"
     fi
     exit 0
 fi

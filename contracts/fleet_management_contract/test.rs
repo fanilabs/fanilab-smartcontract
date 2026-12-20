@@ -2528,3 +2528,88 @@ fn test_every_valid_quorum_up_to_max_signers_is_representable() {
         );
     }
 }
+
+// ── Issues #956 & #957: fleet event compatibility fixtures ───────────────────
+//
+// Each test below exercises the real contract emission path with
+// deterministic inputs, asserts the decoded `Val` shape directly, and prints
+// the emitted event's topics and data as base64 Stellar XDR for capture into
+// `sdk/typescript/fixtures/events/*.json`. See that directory's README for
+// the full regeneration procedure.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #956 — `reactivate_fleet` emits `fleet_reactivated` as
+/// `shared_types::FleetReactivatedEvent { fleet_id, caller }`.
+#[test]
+fn fixture_fleet_reactivated_event_xdr() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    client.deactivate_fleet(&owner, &fleet_id);
+    client.reactivate_fleet(&owner, &fleet_id);
+    assert!(client.get_fleet(&fleet_id).active);
+
+    let (_contract, topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "fleet_reactivated"));
+    let decoded = FleetReactivatedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.fleet_id, fleet_id);
+    assert_eq!(decoded.caller, owner);
+
+    print_event_fixture_xdr(&env, "fleet_reactivated.json");
+}
+
+/// Issue #957 — `accept_fleet_owner_reassignment` (following an admin
+/// proposal via `admin_reassign_fleet_owner`) emits `fleet_owner_reassigned`
+/// as `shared_types::FleetOwnerReassignedEvent { fleet_id, admin, old_owner,
+/// new_owner }`.
+#[test]
+fn fixture_fleet_owner_reassigned_event_xdr() {
+    let (env, client, admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let new_owner = Address::generate(&env);
+
+    client.admin_reassign_fleet_owner(&admin, &fleet_id, &new_owner);
+    client.accept_fleet_owner_reassignment(&new_owner, &fleet_id);
+    assert_eq!(client.get_fleet(&fleet_id).owner, new_owner);
+
+    let (_contract, topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "fleet_owner_reassigned"));
+    let decoded = FleetOwnerReassignedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.fleet_id, fleet_id);
+    assert_eq!(decoded.admin, admin);
+    assert_eq!(decoded.old_owner, owner);
+    assert_eq!(decoded.new_owner, new_owner);
+
+    print_event_fixture_xdr(&env, "fleet_owner_reassigned.json");
+}

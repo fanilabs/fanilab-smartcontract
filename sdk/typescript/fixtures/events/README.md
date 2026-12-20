@@ -7,9 +7,9 @@ decodes a real contract-emitted event correctly.
 
 ## Status: XDR bytes not yet generated
 
-The fixtures in this directory were added for issues #943, #944, #945 and
-#946, each of which has a matching Rust test (see each fixture's
-`regenerate` field) that:
+The fixtures in this directory were added for issues #943, #944, #945,
+#946, #956, #957, #959 and #963, each of which has a matching Rust test
+(see each fixture's `regenerate` field) that:
 
 1. Exercises the real contract function with the deterministic inputs
    recorded in the fixture's `expectedDecoded` field, inside a Soroban test

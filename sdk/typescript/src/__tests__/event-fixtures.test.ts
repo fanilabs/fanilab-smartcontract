@@ -139,3 +139,15 @@ describe('escrow_refunded event fixture (#943)', () => {
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });
+
+describe('delivery_created event fixture (#937)', () => {
+  const fixture = loadFixture('delivery_created');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+describe('user_registered event fixture (#967)', () => {
+  const fixture = loadFixture('user_registered');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});

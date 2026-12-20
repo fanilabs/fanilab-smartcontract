@@ -11,25 +11,12 @@
 # Mainnet safety: deploying to mainnet requires the explicit --confirm-mainnet
 # flag. Without it the script aborts before any signed transaction is built.
 #
-# Delivery inspection (read-only):
-#   ./deploy-contract.sh --inspect-delivery <network> <contract_address> [--json]
-#   Calls delivery_contract.get_pending_escrow_contract(env: Env) -> Option<PendingPeerContractChange>
-#   and prints the pending escrow contract change (or "none").
-#   Example output:
-#     Pending escrow contract change:
-#       escrow_id: 42
-#       peer: GABC...XYZ
-#       status: pending
-#   With --json, emits machine-readable JSON for automation.
-#
-# Slippage tolerance inspection (read-only):
-#   ./deploy-contract.sh --inspect-slippage <network> <contract_address> [--json]
-#   Calls escrow_contract.get_slippage_tolerance(env: Env) -> u32 and prints the
-#   configured slippage tolerance (basis points). Never signs or submits a tx.
-#   Example output:
-#     Slippage tolerance: 50 (0.50%)
-#   With --json, emits machine-readable JSON for automation:
-#     {"contract":"CABC...XYZ","network":"testnet","slippage_tolerance":50}
+INSPECT_DELIVERY=false
+INSPECT_SLIPPAGE=false
+INSPECT_ESCROW=false
+INSPECT_FLEET=false
+INSPECT_JSON=false
+JSON_OUTPUT=false
 
 set -e
 
@@ -40,6 +27,9 @@ WASM_FILE=""
 INSPECT_DELIVERY=false
 INSPECT_SLIPPAGE=false
 INSPECT_JSON=false
+INSPECT_ESCROW=false
+INSPECT_FLEET=false
+JSON_OUTPUT=false
 ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -91,8 +81,17 @@ while [ $# -gt 0 ]; do
             INSPECT_SLIPPAGE=true
             shift
             ;;
+        --inspect-escrow)
+            INSPECT_ESCROW=true
+            shift
+            ;;
+        --inspect-fleet)
+            INSPECT_FLEET=true
+            shift
+            ;;
         --json)
             INSPECT_JSON=true
+            JSON_OUTPUT=true
             shift
             ;;
         *)
@@ -151,34 +150,36 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m' # No Color
 
-# Read-only delivery inspection mode. Calls get_pending_escrow_contract on the
-# delivery contract and prints the result. Never signs or submits a transaction.
-if [ "$INSPECT_DELIVERY" = true ]; then
-    INSPECT_NETWORK=${ARGS[0]:-}
-    INSPECT_CONTRACT=${ARGS[1]:-}
+# Shared validation for read-only inspection modes: requires a supported
+# network and a contract address, plus the stellar and jq CLIs.
+validate_inspect_args() {
+    local mode="$1"
+    local inspect_network="$2"
+    local inspect_contract="$3"
 
-    if [ -z "$INSPECT_NETWORK" ] || [ -z "$INSPECT_CONTRACT" ]; then
-        echo "${RED}❌ Usage: $0 --inspect-delivery <network> <contract_address> [--json]${NC}" >&2
+    if [ -z "$inspect_network" ] || [ -z "$inspect_contract" ]; then
+        echo "${RED}❌ Usage: $0 $mode <network> <contract_address> [--json]${NC}" >&2
         echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
         exit 1
     fi
 
-    case "$INSPECT_NETWORK" in
+    case "$inspect_network" in
         */*|*\\*|*..*)
-            echo "${RED}❌ Invalid network name: '$INSPECT_NETWORK'${NC}" >&2
+            echo "${RED}❌ Invalid network name: '$inspect_network'${NC}" >&2
+            echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
             exit 1
             ;;
     esac
 
-    INSPECT_NETWORK_KNOWN=false
+    local known=false
     for n in "${SUPPORTED_NETWORKS[@]}"; do
-        if [ "$n" = "$INSPECT_NETWORK" ]; then
-            INSPECT_NETWORK_KNOWN=true
+        if [ "$n" = "$inspect_network" ]; then
+            known=true
             break
         fi
     done
-    if [ "$INSPECT_NETWORK_KNOWN" = false ]; then
-        echo "${RED}❌ Unsupported network: '$INSPECT_NETWORK'${NC}" >&2
+    if [ "$known" = false ]; then
+        echo "${RED}❌ Unsupported network: '$inspect_network'${NC}" >&2
         echo "   Supported networks: ${SUPPORTED_NETWORKS[*]}" >&2
         exit 1
     fi
@@ -188,6 +189,114 @@ if [ "$INSPECT_DELIVERY" = true ]; then
         echo "   cargo install --locked stellar-cli" >&2
         exit 1
     fi
+
+    if ! command -v jq &> /dev/null; then
+        echo "${RED}❌ jq not found. It is required to parse contract output.${NC}" >&2
+        echo "   Install it from https://jqlang.github.io/jq/" >&2
+        exit 1
+    fi
+}
+
+# Read-only escrow inspection mode. Calls `get_token(env: Env) -> Address`
+# on the given escrow contract and prints the result. Never signs or submits a
+# transaction. Requires a supported network and a contract address.
+if [ "$INSPECT_ESCROW" = true ]; then
+    INSPECT_NETWORK=${ARGS[0]:-}
+    INSPECT_CONTRACT=${ARGS[1]:-}
+
+    validate_inspect_args --inspect-escrow "$INSPECT_NETWORK" "$INSPECT_CONTRACT"
+
+    # Read-only invocation of get_token(env: Env) -> Address.
+    if ! INSPECT_RAW=$(stellar contract invoke \
+        --id "$INSPECT_CONTRACT" \
+        --network "$INSPECT_NETWORK" \
+        -- get_token 2>&1); then
+        echo "${RED}❌ Failed to call get_token on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        echo "$INSPECT_RAW" >&2
+        exit 1
+    fi
+
+    # The CLI prints the Address return value as a quoted Stellar address.
+    ESCROW_TOKEN=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
+    if ! printf '%s' "$ESCROW_TOKEN" | grep -Eq '^[GC][A-Z2-7]{55}$'; then
+        echo "${RED}❌ Unexpected get_token output: '$INSPECT_RAW'${NC}" >&2
+        exit 1
+    fi
+
+    if [ "$JSON_OUTPUT" = true ]; then
+        jq -n \
+            --arg network "$INSPECT_NETWORK" \
+            --arg contract "$INSPECT_CONTRACT" \
+            --arg token "$ESCROW_TOKEN" \
+            '{network: $network, contract: $contract, function: "get_token", token: $token}'
+    else
+        echo "Escrow token: $ESCROW_TOKEN"
+    fi
+    exit 0
+fi
+
+# Read-only fleet_management inspection mode. Calls
+# `get_pending_identity_contract(env: Env) -> Option<PendingContractAddress>`
+# on the given fleet_management contract and prints the result. Never signs or
+# submits a transaction. Requires a supported network and a contract address.
+if [ "$INSPECT_FLEET" = true ]; then
+    INSPECT_NETWORK=${ARGS[0]:-}
+    INSPECT_CONTRACT=${ARGS[1]:-}
+
+    validate_inspect_args --inspect-fleet "$INSPECT_NETWORK" "$INSPECT_CONTRACT"
+
+    # Read-only invocation of get_pending_identity_contract(env: Env) -> Option<PendingContractAddress>.
+    if ! INSPECT_RAW=$(stellar contract invoke \
+        --id "$INSPECT_CONTRACT" \
+        --network "$INSPECT_NETWORK" \
+        -- get_pending_identity_contract 2>&1); then
+        echo "${RED}❌ Failed to call get_pending_identity_contract on $INSPECT_CONTRACT ($INSPECT_NETWORK)${NC}" >&2
+        echo "$INSPECT_RAW" >&2
+        exit 1
+    fi
+
+    # The CLI prints the Option<PendingContractAddress> return value as a quoted
+    # Stellar address, or "null"/"none" when the option is unset.
+    PENDING_IDENTITY=$(printf '%s' "$INSPECT_RAW" | tr -d '"' | tr -d '[:space:]')
+    if [ -z "$PENDING_IDENTITY" ] || [ "$PENDING_IDENTITY" = "null" ] || [ "$PENDING_IDENTITY" = "none" ]; then
+        PENDING_IDENTITY=""
+    elif ! printf '%s' "$PENDING_IDENTITY" | grep -Eq '^[GC][A-Z2-7]{55}$'; then
+        echo "${RED}❌ Unexpected get_pending_identity_contract output: '$INSPECT_RAW'${NC}" >&2
+        exit 1
+    fi
+
+    if [ "$JSON_OUTPUT" = true ]; then
+        if [ -n "$PENDING_IDENTITY" ]; then
+            jq -n \
+                --arg network "$INSPECT_NETWORK" \
+                --arg contract "$INSPECT_CONTRACT" \
+                --arg pending "$PENDING_IDENTITY" \
+                '{network: $network, contract: $contract, function: "get_pending_identity_contract", pending_identity_contract: $pending}'
+        else
+            jq -n \
+                --arg network "$INSPECT_NETWORK" \
+                --arg contract "$INSPECT_CONTRACT" \
+                '{network: $network, contract: $contract, function: "get_pending_identity_contract", pending_identity_contract: null}'
+        fi
+    else
+        if [ -n "$PENDING_IDENTITY" ]; then
+            echo "Pending identity contract: $PENDING_IDENTITY"
+        else
+            echo "Pending identity contract: none"
+        fi
+    fi
+    exit 0
+fi
+
+# Read-only pending escrow inspection mode. Calls
+# `get_pending_escrow_contract(env: Env) -> Option<PendingContractAddress>`
+# on the given escrow contract and prints the result. Never signs or submits a
+# transaction. Requires a supported network and a contract address.
+if [ "$INSPECT_PENDING_ESCROW" = true ]; then
+    INSPECT_NETWORK=${ARGS[0]:-}
+    INSPECT_CONTRACT=${ARGS[1]:-}
+
+    validate_inspect_args --inspect-pending-escrow "$INSPECT_NETWORK" "$INSPECT_CONTRACT"
 
     if ! INSPECT_RESULT=$(stellar contract invoke \
         --network "$INSPECT_NETWORK" \
@@ -278,6 +387,9 @@ if [ "$INSPECT_SLIPPAGE" = true ]; then
     fi
     exit 0
 fi
+    fi
+    exit 0
+fi
 
 if [ -z "$CONTRACT_NAME" ]; then
     echo "${RED}❌ Usage: $0 <contract_name> [network] [--config <path>] [--wasm-dir <dir> | --wasm <path>] [--confirm-mainnet]${NC}" >&2
@@ -289,13 +401,7 @@ fi
 # deploy exactly those bytes and never rebuild from source. This is what CI
 # uses so the reviewed/staged workflow artifacts are the deployment input.
 if [ -n "$WASM_DIR" ] && [ -n "$WASM_FILE" ]; then
-    echo "${RED}❌ --wasm-dir and --wasm are mutually exclusive.${NC}" >&2
-    exit 1
-fi
-PREBUILT_MODE=false
-if [ -n "$WASM_DIR" ] || [ -n "$WASM_FILE" ]; then
-    PREBUILT_MODE=true
-fi
+    echo "${RED}❌ --wasm-dir and --wasm are mutually exclusive.${
 
 # Reject path separators / traversal sequences outright. This runs before any
 # manifest path is built so invalid input never touches the filesystem.
@@ -323,6 +429,4 @@ if [ "$NETWORK_KNOWN" = false ]; then
 fi
 
 OUTPUT_FILE="$PROJECT_ROOT/contract-ids-$NETWORK.json"
-# Shared lock guarding the manifest read-modify-write 
-
-/* … truncated 2744 chars — edit only what you need near the top … */
+# Shared lock guarding the manifest read-modify-write

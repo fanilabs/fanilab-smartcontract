@@ -37,6 +37,8 @@ This document outlines the available translations of FaniLab documentation.
 - [MONITORING.md](zh-Hans/MONITORING.md) - 简体中文
 - [PERFORMANCE.md](zh-Hans/PERFORMANCE.md) - 简体中文
 - [SDK_DEPENDENCY_POLICY.md](zh-Hans/SDK_DEPENDENCY_POLICY.md) - 简体中文
+- [TRANSLATIONS.md](zh-Hans/TRANSLATIONS.md) - 简体中文
+- [protocol/delivery-protocol.md](zh-Hans/protocol/delivery-protocol.md) - 简体中文
 - Contributions welcome for additional translations
 
 ### Spanish (es)
@@ -163,6 +165,8 @@ docs/
     │   └── event-system.md                   # Simplified Chinese translation
     ├── contract-design/
     │   └── escrow-design.md                   # Simplified Chinese translation
+    ├── protocol/
+    │   └── delivery-protocol.md               # Simplified Chinese translation
     └── sdk/
         └── typescript/
             └── README.md # Simplified Chinese translation
@@ -201,7 +205,7 @@ Example PR title: `docs: add Spanish translation of README.md`
 | French   | ✅     | ❌           | ❌         | In Progress |
 | Portuguese | ✅   | ❌           | ❌         | In Progress |
 | Swahili  | ✅     | ❌           | ❌         | In Progress |
-| Simplified Chinese (zh-Hans) | ❌ | ❌ | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY) | In Progress |
+| Simplified Chinese (zh-Hans) | ❌ | ❌ | ✅ (TESTING, MONITORING, PERFORMANCE, SDK_DEPENDENCY_POLICY, TRANSLATIONS, protocol/delivery-protocol) | In Progress |
 | Spanish  | ✅     | ✅           | ✅         | Complete |
 | Arabic   | ✅     | ✅           | ✅ (GOVERNANCE, MIGRATION_GUIDE, MONITORING, PERFORMANCE, ERROR_CODES, DEPLOYMENT, API, sdk/typescript/README) | In Progress |
 | Mandarin | ❌     | ❌           | ❌         | Needed |
@@ -222,6 +226,8 @@ To read documentation in your preferred language, navigate to the appropriate di
 - **Simplified Chinese (testing guide)**: [阅读简体中文文档](zh-Hans/TESTING.md)
 - **Simplified Chinese (upgrade guide)**: [以简体中文阅读](zh-Hans/UPGRADE_GUIDE.md)
 - **Simplified Chinese (error codes)**: [阅读简体中文版错误代码参考](zh-Hans/ERROR_CODES.md)
+- **Simplified Chinese (translations guide)**: [阅读简体中文翻译指南](zh-Hans/TRANSLATIONS.md)
+- **Simplified Chinese (delivery protocol)**: [阅读简体中文交付协议](zh-Hans/protocol/delivery-protocol.md)
 - **English**: [Read in English](../README.md)
 
 ## Notes on Translations

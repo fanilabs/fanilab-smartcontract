@@ -3,7 +3,7 @@ import * as path from 'path';
 import { scValToNative, xdr } from '@stellar/stellar-sdk';
 
 /**
- * Issues #943-#946 — event compatibility fixtures.
+ * Issues #937-#946, #967, #939-#942 — event compatibility fixtures.
  *
  * Each fixture in `sdk/typescript/fixtures/events/*.json` is a reproducible
  * wire-format example for one on-chain event, produced by a matching Rust
@@ -146,8 +146,124 @@ describe('delivery_created event fixture (#937)', () => {
   const run = fixture.generated ? test : test.skip;
   run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
     const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['delivery_created']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DeliveryCreatedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically, decoded as a plain object.
+    const data = decodeData(fixture) as { delivery_id: bigint; sender: string };
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.sender).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
 describe('user_registered event fixture (#967)', () => {
   const fixture = loadFixture('user_registered');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['user_registered']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // UserRegisteredEvent is a named struct with a single `user` field: an
+    // ScVal::Map with one Symbol key, decoded as a plain object.
+    const data = decodeData(fixture) as { user: string };
+    expect(typeof data.user).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('escrow_released event fixture (#942)', () => {
+  const fixture = loadFixture('escrow_released');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['escrow_released']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::EscrowReleasedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (amount, delivery_id, driver,
+    // platform_fee), decoded as a plain object.
+    const data = decodeData(fixture) as {
+      amount: bigint;
+      delivery_id: bigint;
+      driver: string;
+      platform_fee: bigint;
+    };
+    expect(typeof data.amount).toBe('bigint');
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.platform_fee).toBe('bigint');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('driver_assigned event fixture (#939)', () => {
+  const fixture = loadFixture('driver_assigned');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['driver_assigned']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DriverAssignedEvent is a named struct: an ScVal::Map
+    // with Symbol keys already in alphabetical order (delivery_id, driver),
+    // decoded as a plain object.
+    const data = decodeData(fixture) as { delivery_id: bigint; driver: string };
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.driver).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('delivery_confirmed event fixture (#940)', () => {
+  const fixture = loadFixture('delivery_confirmed');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['delivery_confirmed']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DeliveryConfirmedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (delivery_id, recipient,
+    // timestamp), decoded as a plain object.
+    const data = decodeData(fixture) as {
+      delivery_id: bigint;
+      recipient: string;
+      timestamp: bigint;
+    };
+    expect(typeof data.delivery_id).toBe('bigint');
+    expect(typeof data.recipient).toBe('string');
+    expect(typeof data.timestamp).toBe('bigint');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('delivery_metadata_updated event fixture (#941)', () => {
+  const fixture = loadFixture('delivery_metadata_updated');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['delivery_metadata_updated']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // Data is the raw tuple (delivery_id, sender), not a named struct —
+    // see the fixture's own note. DeliveryId is a Rust tuple-struct
+    // wrapping one u64, which encodes as a one-element ScVal::Vec rather
+    // than transparently as the bare number, so the first element decodes
+    // as a one-item array, not a bare bigint.
+    const data = decodeData(fixture) as [unknown[], string];
+    expect(Array.isArray(data)).toBe(true);
+    expect(data).toHaveLength(2);
+    expect(Array.isArray(data[0])).toBe(true);
+    expect(typeof data[0][0]).toBe('bigint');
+    expect(typeof data[1]).toBe('string');
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });

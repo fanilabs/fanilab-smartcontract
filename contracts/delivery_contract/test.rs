@@ -3325,3 +3325,104 @@ fn fixture_dispute_resolved_event_xdr() {
 
     print_event_fixture_xdr(&env, "dispute_resolved.json");
 }
+
+/// Issue #939 — `assign_driver` emits `driver_assigned` as
+/// `shared_types::DriverAssignedEvent { delivery_id, driver }`.
+/// Deterministic inputs: the first delivery created in a fresh contract
+/// (delivery_id = 1), assigned by the sender (shipper), using the standard
+/// `setup_full` fixture whose `MockReputationContract` reports the driver as
+/// registered, not suspended, and KYC-verified by default — the simplest
+/// real path into this event.
+#[test]
+fn fixture_driver_assigned_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Active
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "driver_assigned"));
+    let decoded: DriverAssignedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.driver, driver);
+
+    print_event_fixture_xdr(&env, "driver_assigned.json");
+}
+
+/// Issue #940 — `confirm_delivery` emits `delivery_confirmed` as
+/// `shared_types::DeliveryConfirmedEvent { delivery_id, recipient,
+/// timestamp }`. Deterministic inputs: the first delivery created in a
+/// fresh contract (delivery_id = 1), assigned a driver, then confirmed by
+/// the recipient at the default test ledger timestamp. `confirm_delivery`
+/// cross-calls `MockEscrowContract::mark_holdback_escrow` (a no-op mock) and
+/// `MockReputationContract::increase_reputation`, so no real escrow or
+/// reputation side effects constrain the deterministic inputs here.
+#[test]
+fn fixture_delivery_confirmed_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+    client.confirm_delivery(&recipient, &delivery_id);
+
+    let delivery = client.get_delivery(&delivery_id);
+    assert_eq!(delivery.status, DeliveryStatus::Delivered);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_confirmed"));
+    let decoded: DeliveryConfirmedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.recipient, recipient);
+    assert_eq!(decoded.timestamp, delivery.delivered_at.unwrap());
+
+    print_event_fixture_xdr(&env, "delivery_confirmed.json");
+}
+
+/// Issue #941 — `update_delivery_metadata` emits `delivery_metadata_updated`
+/// as the raw tuple `(delivery_id, sender)`. Unlike every other event this
+/// contract emits, this one is NOT a named `#[contracttype]` struct and is
+/// not documented at all in `docs/architecture/event-system.md` (flagged
+/// separately; not changed here since altering the payload shape would be
+/// a breaking change beyond this issue's scope). `DeliveryId` is a Rust
+/// tuple-struct wrapping a single `u64`, which soroban-sdk encodes as a
+/// ONE-ELEMENT `ScVal::Vec` (not transparently as the bare number) — see
+/// `delivery_cancelled.json`'s note for the same pattern. Deterministic
+/// inputs: the first delivery created in a fresh contract (delivery_id = 1),
+/// with its destination changed by the sender while still `Pending`.
+#[test]
+fn fixture_delivery_metadata_updated_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    let mut updated_metadata = get_test_metadata(&env, 1);
+    updated_metadata.destination = String::from_str(&env, "Updated Destination");
+    client.update_delivery_metadata(&shipper, &delivery_id, &updated_metadata);
+
+    assert_eq!(
+        client.get_delivery(&delivery_id).metadata.destination,
+        String::from_str(&env, "Updated Destination")
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_metadata_updated"));
+    let decoded: (DeliveryId, Address) = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.0.value(), delivery_id.value());
+    assert_eq!(decoded.1, shipper);
+
+    print_event_fixture_xdr(&env, "delivery_metadata_updated.json");
+}

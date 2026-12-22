@@ -151,3 +151,103 @@ describe('user_registered event fixture (#967)', () => {
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });
+
+describe('driver_registered event fixture (#964)', () => {
+  const fixture = loadFixture('driver_registered');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['driver_registered']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DriverRegisteredEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (driver, kyc_verified, starting_score).
+    const data = decodeData(fixture) as {
+      driver: string;
+      kyc_verified: boolean;
+      starting_score: number;
+    };
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.kyc_verified).toBe('boolean');
+    expect(typeof data.starting_score).toBe('number');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('driver_suspended event fixture (#965)', () => {
+  const fixture = loadFixture('driver_suspended');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['driver_suspended']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::DriverSuspendedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (admin, driver).
+    const data = decodeData(fixture) as {
+      admin: string;
+      driver: string;
+    };
+    expect(typeof data.admin).toBe('string');
+    expect(typeof data.driver).toBe('string');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('reputation_decreased event fixture (#970)', () => {
+  const fixture = loadFixture('reputation_decreased');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['reputation_decreased']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::ReputationDecreasedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (applied_delta, driver, new_score,
+    // points, previous_score).
+    const data = decodeData(fixture) as {
+      applied_delta: number;
+      driver: string;
+      new_score: number;
+      points: number;
+      previous_score: number;
+    };
+    expect(typeof data.applied_delta).toBe('number');
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.new_score).toBe('number');
+    expect(typeof data.points).toBe('number');
+    expect(typeof data.previous_score).toBe('number');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});
+
+describe('reputation_awarded event fixture (#971)', () => {
+  const fixture = loadFixture('reputation_awarded');
+
+  const run = fixture.generated ? test : test.skip;
+  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
+    const topics = decodeTopics(fixture);
+    expect(topics).toEqual(['reputation_awarded']);
+    expect(topics).toEqual(fixture.expectedDecoded.topics);
+
+    // shared_types::ReputationAwardedEvent is a named struct: an ScVal::Map
+    // with Symbol keys sorted alphabetically (applied_delta, driver, new_score,
+    // points, previous_score).
+    const data = decodeData(fixture) as {
+      applied_delta: number;
+      driver: string;
+      new_score: number;
+      points: number;
+      previous_score: number;
+    };
+    expect(typeof data.applied_delta).toBe('number');
+    expect(typeof data.driver).toBe('string');
+    expect(typeof data.new_score).toBe('number');
+    expect(typeof data.points).toBe('number');
+    expect(typeof data.previous_score).toBe('number');
+    expect(data).toEqual(fixture.expectedDecoded.data);
+  });
+});

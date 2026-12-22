@@ -7654,3 +7654,66 @@ fn test_escrow_index_page_does_not_refetch_same_page() {
     });
     assert_eq!(stored, Some(20_000u64));
 }
+
+// ── Issue #942: escrow_released SDK event compatibility fixture ────────────
+//
+// Exercises the real `release_escrow` emission path with deterministic
+// inputs and prints the emitted event's topics/data as base64 Stellar XDR,
+// to be captured into `sdk/typescript/fixtures/events/escrow_released.json`.
+// See that fixture directory's README for the full regeneration procedure;
+// in short:
+//   cargo test -p escrow_contract --lib fixture_escrow_released_event_xdr -- --nocapture
+
+/// Issue #942 — `release_escrow` emits `escrow_released` as
+/// `shared_types::EscrowReleasedEvent { delivery_id, driver, amount,
+/// platform_fee }`. Deterministic inputs: delivery_id=901, amount=1000,
+/// contract initialized with a 0 platform fee and no fleet_management
+/// contract configured, released directly by the admin (the simplest real
+/// path into this event — `require_delivery_lifecycle_caller` lets an admin
+/// through unconditionally). With a 0 fee, `platform_fee` is 0 and the full
+/// `amount` is paid to the driver.
+#[test]
+fn fixture_escrow_released_event_xdr() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    const AMOUNT: i128 = 1000;
+    const DELIVERY_ID: u64 = 901;
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, AMOUNT);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+    client.release_escrow(&admin, &DELIVERY_ID);
+
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Released
+    );
+    assert_eq!(balance(&env, &token, &driver), AMOUNT);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "escrow_released"));
+    let decoded: EscrowReleasedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, DELIVERY_ID);
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.amount, AMOUNT);
+    assert_eq!(decoded.platform_fee, 0);
+
+    print_event_fixture_xdr(&env, "escrow_released.json");
+}

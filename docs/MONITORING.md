@@ -30,6 +30,52 @@ Comprehensive monitoring ensures system health and early issue detection.
 
 ## Monitoring Tools
 
+### Contract Inspection Commands
+
+The repository ships read-only shell commands under `scripts/inspection/` for
+operators who need to inspect on-chain contract state from a terminal without
+hand-building a contract invocation. Each command takes the network and the
+deployed contract address, invokes a view function, and prints its result; none
+of them sign a transaction or mutate state.
+
+```bash
+# Whether delivery_contract currently requires KYC-verified drivers (Issue #976)
+./scripts/inspection/delivery-get-require-kyc.sh <network> <delivery-contract-address>
+
+# The escrow_contract address delivery_contract is wired to (Issue #977)
+./scripts/inspection/delivery-get-escrow-contract.sh <network> <delivery-contract-address>
+
+# Whether an address holds an admin role in dispute_resolution_contract (Issue #978)
+./scripts/inspection/dispute-resolution-is-admin.sh <network> <dispute-contract-address> <admin-address>
+
+# The timelocked delivery-contract change pending in dispute_resolution_contract (Issue #981)
+./scripts/inspection/dispute-resolution-get-pending-delivery-contract.sh <network> <dispute-contract-address>
+
+# The protocol version stored in escrow_contract (Issue #986)
+./scripts/inspection/escrow-get-protocol-version.sh <network> <escrow-contract-address> [--json]
+
+# The configured identity_reputation_contract address in fleet_management_contract (Issue #989)
+./scripts/inspection/fleet-get-identity-contract.sh <network> <fleet-contract-address> [--json]
+
+# The timelocked escrow-contract change pending in fleet_management_contract (Issue #990)
+./scripts/inspection/fleet-get-pending-escrow-contract.sh <network> <fleet-contract-address> [--json]
+
+# The configured escrow_contract address in fleet_management_contract (Issue #991)
+./scripts/inspection/fleet-get-escrow-contract.sh <network> <fleet-contract-address> [--json]
+```
+
+Representative output (pass `--json` for machine-readable JSON):
+
+```text
+$ ./scripts/inspection/escrow-get-protocol-version.sh testnet CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE
+network:          testnet
+contract:         CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE
+protocol_version: 1
+
+$ ./scripts/inspection/fleet-get-identity-contract.sh testnet CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE --json
+{"network":"testnet","contract":"CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE","function":"get_identity_contract","identity_contract":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"}
+```
+
 ### Stellar Horizon API
 Monitor transactions and contract events:
 ```bash

@@ -49,6 +49,13 @@ Secure two-step process:
 
 This prevents accidental transfers and ensures new admin has access.
 
+#### Stale Proposal Expiration and Reset Semantics
+
+To prevent lingering, unexecuted admin removal nominations from posing operational risks or becoming attack surfaces over extended time horizons:
+1. **Proposal TTL**: Pending nominations or removals have an effective validity lifetime (recommended 7 days).
+2. **Explicit Cancellation**: The proposing admin may cancel any unfinalized nomination immediately via `cancel_admin_proposal`.
+3. **State Resets**: Any mutation to the underlying admin roster automatically resets pending proposal state, invalidating in-flight proposals that were formulated against prior roster snapshots.
+
 ### Dispute Resolution Admin Roster
 
 `dispute_resolution_contract` is governed by a **multi-admin roster** rather
@@ -71,6 +78,13 @@ structural guards:
 (`admin_added` / `admin_removed`) whose payload is `(caller, affected_admin)`,
 so the remaining admins and any off-chain monitoring can detect roster changes
 immediately. `list_admins` always reflects the current roster.
+
+#### Stale Proposal Expiration and Reset Semantics
+
+To prevent lingering, unexecuted admin removal nominations from posing operational risks or becoming attack surfaces over extended time horizons:
+1. **Proposal TTL**: Pending nominations or removals have an effective validity lifetime (recommended 7 days).
+2. **Explicit Cancellation**: The proposing admin may cancel any unfinalized nomination immediately via `cancel_admin_proposal`.
+3. **State Resets**: Any mutation to the underlying admin roster automatically resets pending proposal state, invalidating in-flight proposals that were formulated against prior roster snapshots.
 
 ### Dispute Resolution
 
@@ -110,6 +124,19 @@ If funds stuck due to edge case:
 - Admin can manually trigger releases
 - Requires thorough off-chain verification
 - All operations logged on-chain
+
+#### Emergency Treasury Recovery (`admin_force_update_treasury`)
+
+`admin_force_update_treasury` updates the fleet treasury address stored in `fleet_management_contract`. This is **not** an immediate redirect of active driver payouts:
+
+- **Future escrows**: New escrows created after the update snapshot the new treasury address into their `EscrowPayoutAddress` field, so their payouts go to the updated treasury.
+- **Existing escrows**: Escrows that already recorded an `EscrowPayoutAddress` at creation time keep that snapshot. `payout_driver` honors the stored snapshot, so an emergency fleet treasury update does **not** change the payout destination of an already-created escrow.
+
+**Operator guidance for identifying existing snapshotted payouts:**
+1. Enumerate the escrows you are concerned about (e.g. by escrow ID) and inspect each escrow's stored `EscrowPayoutAddress` value.
+2. Treat any escrow whose `EscrowPayoutAddress` differs from the newly configured fleet treasury as still paying out to the old destination.
+3. For those escrows, recovery requires an explicit per-escrow action (such as admin-triggered release/refund or dispute resolution) rather than relying on the fleet treasury update alone.
+4. Verify the resulting payout destination on-chain before and after any recovery action, and record the transaction hashes in the governance log.
 
 ## Decentralization Roadmap
 

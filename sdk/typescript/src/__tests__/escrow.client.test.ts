@@ -1,4 +1,4 @@
-import { Address, nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { nativeToScVal, scValToNative, xdr } from '@stellar/stellar-sdk';
 
 import { EscrowClient } from '../clients/escrow.client';
 import { ContractInvoker } from '../clients/invoker';
@@ -14,7 +14,7 @@ import { ContractInvoker } from '../clients/invoker';
  * native shape it would see on-chain.
  */
 function mockInvoker(retvals: Record<string, xdr.ScVal[]>): jest.SpyInstance {
-  const call = jest.fn(async (functionName: string, args: xdr.ScVal[]) => {
+  const call = jest.fn(async (functionName: string, _args: xdr.ScVal[]) => {
     const queue = retvals[functionName];
     if (!queue || queue.length === 0) {
       return undefined;
@@ -167,7 +167,7 @@ describe('EscrowClient releaseExpiredHoldback binding (issue #452)', () => {
   it('propagates a reverted holdback release to the caller', async () => {
     const call = jest
       .spyOn(ContractInvoker.prototype, 'call')
-      .mockRejectedValue(new Error('Soroban simulation failed: EscrowError::TimelockNotElapsed'));
+      .mockRejectedValue(new Error('Soroban simulation failed: FaniLabError::TimelockNotElapsed'));
 
     await expect(client().releaseExpiredHoldback({ deliveryId: 7n })).rejects.toThrow(
       'TimelockNotElapsed',
@@ -262,7 +262,7 @@ describe('EscrowClient settlement contract timelock lifecycle (Issue #485)', () 
     jest
       .spyOn(ContractInvoker.prototype, 'call')
       .mockRejectedValue(
-        new Error('Soroban simulation failed: EscrowError::TimelockNotElapsed'),
+        new Error('Soroban simulation failed: FaniLabError::TimelockNotElapsed'),
       );
 
     await expect(client().confirmSettlementContract({ admin: ADMIN })).rejects.toThrow(

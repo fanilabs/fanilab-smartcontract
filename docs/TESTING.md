@@ -1,211 +1,186 @@
-# Testing Guide
+# Testing
 
-Comprehensive testing guide for FaniLab Smart Contracts.
+This document describes how the test suites are organized and how to run them.
 
-## Overview
+## Running tests
 
-FaniLab uses a multi-layered testing approach:
-1. **Unit Tests** - Test individual functions in isolation
-2. **Integration Tests** - Test contract interactions
-3. **Property-Based Tests** - Test invariants and edge cases
-4. **Fuzzing** - Discover unexpected behaviors
-5. **Gas Profiling** - Optimize resource usage
+### TypeScript SDK
 
-## Running Tests
+```bash
+cd sdk/typescript
+npm test
+```
 
-### Quick Test
+### Contracts
+
 ```bash
 cargo test
 ```
 
-### Verbose Output
+## SDK encoder parity tests
+
+The TypeScript SDK includes parity tests under `sdk/typescript/src/__tests__` that
+validate the SDK encoders against the compiled contract specifications.
+
+### What is validated
+
+For every exposed contract method, the parity tests compare the SDK encoder
+output against the contract spec extracted from the compiled WASM binaries:
+
+- **Argument count** — the number of arguments the SDK encoder produces must
+  match the number of parameters declared in the contract spec.
+- **Argument order** — arguments must be encoded in the same order as declared
+  in the contract spec.
+- **ScVal types** — each encoded argument must use the ScVal type declared for
+  the corresponding parameter in the contract spec.
+
+### Extracting contract specs from WASM
+
+Soroban contract specs are embedded in the compiled WASM binaries as custom
+sections. The parity tests parse these spec entries directly from the WASM
+artifacts so that the SDK encoders are checked against the actual compiled
+contract interface rather than a hand-maintained copy.
+
+To regenerate the WASM artifacts used by the parity tests, build the contracts:
+
 ```bash
-cargo test -- --nocapture
+cargo build --target wasm32-unknown-unknown --release
 ```
 
-### Specific Contract
-```bash
-cargo test -p escrow_contract
-cargo test -p delivery_contract
-```
+The resulting `.wasm` files are consumed by the parity tests to extract the
+contract spec entries.
 
-### Single Test
-```bash
-cargo test test_name
-```
+### Adding coverage for a new method
 
-## Unit Testing
+When a new method is exposed by a contract, the parity test will automatically
+pick it up from the extracted contract spec. If the SDK encoder for that method
+does not match the spec (argument count, order, or ScVal types), the test will
+fail with a message identifying the mismatched method and argument.
 
-### Test Structure
+## Testing authorization without blanket `mock_all_auths()`
+
+Calling `env.mock_all_auths()` (or `env.mock_all_auths_allowing_non_root_auth()`)
+automatically approves **every** `require_auth()` and `require_auth_for_args()`
+check in a test. While convenient during fixture setup, relying on blanket mocks
+for authorization-sensitive tests can hide critical security regressions:
+
+- A missing `require_auth()` call will never fail a test.
+- Passing the wrong caller address (e.g., checking `admin` instead of `buyer`
+  or `carrier`) will still succeed silently.
+- Unexpected nested cross-contract authorizations (`sub_invokes`) go unchecked.
+
+### 1. Prefer targeted `env.mock_auths(...)` for security-critical paths
+
+Grant authorization explicitly for the exact caller, contract, function name,
+and arguments expected by the entrypoint:
+
 ```rust
-#[cfg(test)]
-mod test {
-    use super::*;
-    
-    #[test]
-    fn test_function_name() {
-        // Setup
-        let env = Env::default();
-        
-        // Execute
-        let result = function_under_test();
-        
-        // Assert
-        assert_eq!(result, expected);
-    }
+use soroban_sdk::{
+    testutils::{Address as _, MockAuth, MockAuthInvoke},
+    Address, Env, IntoVal,
+};
+
+#[test]
+fn test_admin_only_entrypoint_with_targeted_auth() {
+    let env = Env::default();
+    let contract_id = env.register(MyContract, ());
+    let client = MyContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+
+    // Authorize only `admin` invoking `set_config` with the exact arguments.
+    client
+        .mock_auths(&[MockAuth {
+            address: &admin,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_config",
+                args: (admin.clone(), 100u32).into_val(&env),
+                sub_invokes: &[],
+            },
+        }])
+        .set_config(&admin, &100u32);
 }
 ```
 
-### Example: Escrow Test
+### 2. Assert recorded authorizations with `env.auths()`
+
+When a test uses `env.mock_all_auths()` for multi-step setup, assert the exact
+authorization tree recorded on the target call via `env.auths()`:
+
+```rust
+use soroban_sdk::{
+    testutils::{AuthorizedFunction, AuthorizedInvocation},
+    Symbol,
+};
+
+let auths = env.auths();
+assert_eq!(auths.len(), 1);
+let (authorized_addr, invocation) = &auths[0];
+assert_eq!(authorized_addr, &expected_caller);
+assert_eq!(
+    invocation.function,
+    AuthorizedFunction::Contract((
+        contract_id.clone(),
+        Symbol::new(&env, "release_funds"),
+        expected_args,
+    ))
+);
+```
+
+### 3. Write negative tests without any auth mocks
+
+To prove an entrypoint actually enforces authorization, invoke it in a clean
+`Env::default()` **without** calling `mock_all_auths()` (or mock only a
+non-privileged account) and assert that the call fails:
+
 ```rust
 #[test]
-fn test_create_and_release_escrow() {
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn test_unauthorized_caller_is_rejected() {
     let env = Env::default();
-    let contract = EscrowContractClient::new(&env, &contract_id);
-    
-    // Initialize
-    contract.init(&admin, &token, &250);
-    
-    // Create escrow
-    contract.create_escrow(&sender, &recipient, &driver, &1, &token, &1000);
-    
-    // Release
-    contract.release_escrow(&recipient, &1);
-    
-    // Verify
-    let escrow = contract.get_escrow(&1);
-    assert_eq!(escrow.status, EscrowState::Released);
-}
-```
-
-## Coverage
-
-### Install Coverage Tool
-```bash
-cargo install cargo-tarpaulin
-```
-
-### Generate Coverage Report
-```bash
-cargo tarpaulin --out Html --output-dir coverage
-```
-
-### View Report
-```bash
-# Open coverage/index.html in browser
-```
-
-### Coverage Goals
-- **Overall**: > 80%
-- **Critical paths**: 100%
-- **Error handling**: > 90%
-
-## Integration Testing
-
-Tests for cross-contract interactions.
-
-### Test File Structure
-```
-tests/
-  ├── integration_tests/
-  │   ├── delivery_escrow_flow.rs
-  │   ├── dispute_resolution.rs
-  │   └── settlement_integration.rs
-```
-
-### Example
-```rust
-#[test]
-fn test_full_delivery_flow() {
-    let env = Env::default();
-    
-    // Deploy contracts
-    let escrow = deploy_escrow(&env);
-    let delivery = deploy_delivery(&env);
-    
-    // Create delivery
-    let delivery_id = delivery.create_delivery(...);
-    
-    // Fund escrow
-    escrow.create_escrow(..., delivery_id, ...);
-    
-    // Assign driver
-    delivery.assign_driver(..., delivery_id, ...);
-    
-    // Complete delivery
-    delivery.confirm_delivery(..., delivery_id);
-    
-    // Verify escrow released
-    let escrow_rec = escrow.get_escrow(&delivery_id);
-    assert_eq!(escrow_rec.status, EscrowState::Released);
-}
-```
-
-## Security Testing
-
-### Access Control Tests
-```rust
-#[test]
-#[should_panic(expected = "Unauthorized")]
-fn test_unauthorized_admin_action() {
-    let env = Env::default();
+    let contract_id = env.register(MyContract, ());
+    let client = MyContractClient::new(&env, &contract_id);
     let attacker = Address::generate(&env);
-    
-    contract.update_platform_fee(&attacker, &500);
+
+    // No `mock_all_auths()` here: missing or invalid auth must trap.
+    client.restricted_action(&attacker);
 }
 ```
 
-### Reentrancy Tests
-```rust
-#[test]
-fn test_no_reentrancy_on_release() {
-    // Attempt reentrancy attack
-    // Verify state updated before external call
-}
-```
+### Guidelines for contributors
 
-### Integer Overflow Tests
-```rust
-#[test]
-fn test_fee_calculation_max_values() {
-    let max_amount = i128::MAX;
-    let fee = calculate_fee(max_amount, 10000);
-    assert!(fee > 0);
-    assert!(fee < max_amount);
-}
-```
+- **New authorization-sensitive entrypoints** must include at least one negative
+  test without `mock_all_auths()` and one test verifying the exact signer via
+  `mock_auths(...)` or `env.auths()`.
+- **Cross-contract calls** should enumerate expected `sub_invokes` explicitly
+  rather than falling back to `mock_all_auths_allowing_non_root_auth()` in the
+  assertion phase.
+- **Fixture setup helpers** may use `mock_all_auths()` only to initialize
+  unrelated state, provided the test resets or scopes authorizations before
+  exercising the behavior under test.
 
-## Property-Based Testing
+## End-to-end testing on a local network
 
-### Property Tests
-`proptest` is already declared as a dev-dependency in the crates that use it, so contributors should add it only when extending property coverage to a new crate:
+The in-process `Env` fixtures used by the contract tests are fast and
+deterministic, but they do not exercise RPC, transaction submission, or the
+deployed application configuration. For end-to-end testing, run the contracts
+against a local Stellar network instead of a public testnet.
 
-```bash
-cargo add proptest --dev --package escrow_contract
-```
+The local-network walkthrough in [DEPLOYMENT.md](./DEPLOYMENT.md) covers the
+full setup:
 
-The existing examples live in the escrow and identity reputation crates, and the workspace already includes the dependency there.
+- **Prerequisites** — the exact tool versions and local network environment
+  required.
+- **Local RPC and network configuration** — starting a local RPC endpoint and
+  pointing the SDK and scripts at it.
+- **Token and account setup** — creating funded test identities and a test
+  token.
+- **Deployment** — deploying and initializing the contracts against the local
+  network, plus a minimal verified invocation.
+- **Teardown and state reset** — resetting local state without touching public
+  network manifests.
 
-## Performance Testing
+Use the in-process `Env` fixtures for unit and contract-level tests, and the
+local-network walkthrough when you need to verify RPC, deployment, and
+application configuration end to end.
 
-For benchmark guidance, use the authoritative recipe in `docs/PERFORMANCE.md`. The old `cargo test --release -- --nocapture | grep "instructions"` command was removed because it produced no output and was not backed by a real performance harness in this workspace.
-
-## Best Practices
-
-1. **Test Names**: Descriptive, start with `test_`
-2. **Isolation**: Each test independent
-3. **Setup**: Use helper functions
-4. **Assertions**: Clear, specific
-5. **Edge Cases**: Test boundaries
-6. **Error Cases**: Test all errors
-7. **State Changes**: Verify all effects
-8. **Events**: Assert events emitted
-
-## Continuous Integration
-
-Tests run automatically on:
-- Every commit to PR
-- Daily security audits
-- Before deployment
-
-See `.github/workflows/ci.yml`

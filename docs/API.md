@@ -23,6 +23,7 @@ The protocol supports on-chain secondary indexes to enable efficient queries wit
 Secondary indexes are maintained alongside primary records in persistent storage for:
 - **Deliveries by Sender** — all delivery IDs initiated by a given sender
 - **Deliveries by Recipient** — all delivery IDs with a given recipient
+- **Deliveries by Driver** — all delivery IDs assigned to a given driver
 - **Escrows by Sender** — all escrow delivery IDs initiated by a given sender
 - **Escrows by Recipient** — all escrow delivery IDs for a given recipient
 - **Escrows by Driver** — all escrow delivery IDs assigned to a given driver
@@ -35,14 +36,30 @@ These indexes are automatically maintained by the respective contracts and are b
 **Delivery Contract:**
 - `get_deliveries_by_sender(sender: Address) -> Vec<DeliveryId>` — all deliveries by sender
 - `get_deliveries_by_recipient(recipient: Address) -> Vec<DeliveryId>` — all deliveries to recipient
+- `get_deliveries_by_driver(driver: Address) -> Vec<DeliveryId>` — all deliveries assigned to a driver
+- `get_deliveries_page(owner: Address, kind: u32, offset: u32, limit: u32) -> Vec<DeliveryId>` — a page from a delivery index
 
 **Escrow Contract:**
 - `get_escrows_by_sender(sender: Address) -> Vec<u64>` — all escrow delivery IDs by sender
 - `get_escrows_by_recipient(recipient: Address) -> Vec<u64>` — all escrow delivery IDs for recipient
 - `get_escrows_by_driver(driver: Address) -> Vec<u64>` — all escrow delivery IDs for driver
+- `get_escrows_page(owner: Address, kind: u32, offset: u32, limit: u32) -> Vec<u64>` — a page from an escrow index
 
 **Fleet Management Contract:**
 - `get_fleet_roster(fleet_id: FleetId, offset: u32, limit: u32) -> Vec<Address>` — a page of active drivers in a fleet (limit clamped to 100)
+- `get_fleet_roster_generation(fleet_id: FleetId) -> u64` — the roster generation for a fleet; increments on every membership change
+
+### Pagination Guidelines
+
+Use `get_deliveries_page` and `get_escrows_page` to retrieve indexes larger
+than one page. Both accept a zero-based `offset` and a `limit` that is clamped
+to 100; request subsequent pages by increasing the offset by the number of
+records returned (for example, offsets 0, 100, 200 with a limit of 100).
+`kind` selects the index: `0` = sender, `1` = recipient, and `2` = driver.
+An unknown owner or offset beyond the end returns an empty vector. The
+non-paginated sender/recipient/driver getters are convenient for small indexes
+but return at most the first 100 records; use the page methods to enumerate
+larger indexes.
 
 ### Interim: Event-Replay Indexing
 
@@ -86,7 +103,7 @@ Initialize the escrow contract with admin and platform settings.
 
 **Parameters:**
 - `admin: Address` - Admin account with privileged operations
-- `token: Address` - Token contract used for escrow payments
+- `token: Address` - Configured Stellar token contract; must implement the token `decimals()` interface
 - `platform_fee_bps: u32` - Platform fee in basis points (e.g., 250 = 2.5%)
 
 **Authorization:** Contract deployer
@@ -124,7 +141,9 @@ escrow_contract.update_platform_fee(
 ```
 
 #### `propose_admin`
-Initiate admin transfer to a new address.
+Initiate admin transfer to a new address. The current admin can cancel a
+pending nomination with `cancel_admin_proposal` before the proposed admin
+accepts. This emits `admin_proposed` with `(current_admin, new_admin)`.
 
 **Parameters:**
 - `current_admin: Address` - Current admin address
@@ -138,6 +157,25 @@ escrow_contract.propose_admin(
     &current_admin,
     &new_admin_address
 );
+```
+
+#### `cancel_admin_proposal`
+Cancel the pending admin nomination. Only the current admin may cancel, and a
+proposal must be pending. Emits `admin_proposal_cancelled` with
+`(current_admin, cancelled_admin)`.
+
+**Parameters:**
+- `current_admin: Address` - Current admin address
+
+**Authorization:** Current admin
+
+**Errors:**
+- `Unauthorized` - Caller is not the current admin
+- `InvalidState` - No admin proposal is pending
+
+**Example:**
+```rust
+escrow_contract.cancel_admin_proposal(&current_admin);
 ```
 
 #### `accept_admin`
@@ -269,6 +307,8 @@ escrow_contract.set_dispute_resolution_contract(
 #### `set_delivery_contract`
 Configure the delivery contract address that `create_escrow` and
 `create_escrows_batch` cross-call to verify delivery integrity (Issue #295).
+This call proposes a new address; the active address remains unchanged until
+the three-day review period elapses and `confirm_delivery_contract` is called.
 
 When configured, both creation entry points:
 1. Confirm that a delivery record for the supplied `delivery_id` exists
@@ -301,7 +341,15 @@ leave the delivery contract unconfigured.
 - `Unauthorized` - Caller is not the configured admin
 - `NotInitialized` - Contract has not been initialised
 
-**Events:** none (configuration change only)
+**Events:** `delivery_contract_change_proposed`; confirmation emits
+`delivery_contract_updated`.
+
+#### `confirm_delivery_contract`
+Apply the pending delivery contract after its three-day review period.
+
+**Parameters:** none
+
+**Authorization:** Permissionless after the proposal's activation time
 
 **Example:**
 ```rust
@@ -354,6 +402,13 @@ Each tier maps a sender-volume threshold (see `get_sender_volume`) to a discount
 (in basis points) subtracted from the base platform fee. Tiers must be strictly
 ascending by `volume_threshold` (no duplicates, no descending runs) and each
 `discount_bps` must not exceed the max platform fee (1000 = 10%).
+
+**Units:** `volume_threshold` is compared against the sender's **completed
+settlement count** (`SenderVolume`, a `u32`), *not* against token amounts or
+monetary value. A threshold of `1_000` means "after 1,000 completed
+settlements", regardless of whether each settlement was worth 1 USDC or
+1,000,000 USDC. See [`get_sender_volume`](#get_sender_volume) for the exact
+increment rules and a worked example.
 
 **Parameters:**
 - `admin: Address` - Admin address
@@ -589,6 +644,10 @@ Admin resolution: release to driver or refund to sender.
 
 **Authorization:** Admin only
 
+For escrows of at least 1,000,000 raw token units, direct admin calls are
+rejected; high-value verdicts must go through `dispute_resolution_contract`
+and receive approval from two distinct mediators.
+
 **Errors:**
 - `Unauthorized` - Caller not admin
 - `InvalidState` - Escrow not in Paused state
@@ -613,6 +672,10 @@ Admin resolution: split funds between sender and driver.
 - `sender_share_bps: u32` - Sender's share in basis points (0-10000)
 
 **Authorization:** Admin only
+
+For escrows of at least 1,000,000 raw token units, direct admin calls are
+rejected; high-value verdicts must go through `dispute_resolution_contract`
+and receive approval from two distinct mediators.
 
 **Errors:**
 - `Unauthorized` - Caller not admin
@@ -724,20 +787,22 @@ escrow_contract.release_expired_holdback(&delivery_id);
 Admin-only configuration: set the holdback window (in seconds) that must elapse
 before `release_expired_holdback` may be called.
 
-The window must be at least `MIN_HOLDBACK_WINDOW_SECONDS` (86 400 s = 1 day) to
-guarantee the recipient has a realistic opportunity to either release the escrow or
-raise a dispute before the driver can claim it unilaterally. The default when no
-value has been set is `DEFAULT_HOLDBACK_WINDOW_SECONDS` (259 200 s = 3 days).
+The window must be between `MIN_HOLDBACK_WINDOW_SECONDS` (86 400 s = 1 day) and
+`MAX_HOLDBACK_WINDOW_SECONDS` (31 536 000 s = 1 year), inclusive. The minimum
+guarantees the recipient has a realistic opportunity to either release the escrow
+or raise a dispute before the driver can claim it unilaterally; the maximum
+prevents impractically long release timelines. The default when no value has
+been set is `DEFAULT_HOLDBACK_WINDOW_SECONDS` (259 200 s = 3 days).
 
 **Parameters:**
 - `admin: Address` - Admin address (must sign)
-- `new_window_seconds: u64` - New holdback window in seconds (must be ≥ 86 400)
+- `new_window_seconds: u64` - New holdback window in seconds (must be between 86 400 and 31 536 000, inclusive)
 
 **Authorization:** Admin only
 
 **Errors:**
 - `Unauthorized` - Caller is not the stored admin
-- `InvalidState` - `new_window_seconds` is below `MIN_HOLDBACK_WINDOW_SECONDS` (86 400 s)
+- `InvalidState` - `new_window_seconds` is outside the permitted range of 86 400–31 536 000 seconds
 
 **Events:** `holdback_window_updated`
 
@@ -884,14 +949,69 @@ is the key metric referenced by `docs/MONITORING.md` and the basis for
 **Returns:** `i128`
 
 #### `get_sender_volume`
-Returns the sender's payout count, incremented each time a payout is executed
-for the sender, used to select the applicable volume-discount tier. Returns `0`
-for a sender with no payouts yet.
+Returns the sender's **completed-settlement count** — a `u32` counter, starting
+at `0`, that is incremented by exactly **one** each time a settlement for that
+sender completes successfully. It is used to select the applicable
+volume-discount tier from [`get_volume_tiers`](#get_volume_tiers). Returns `0`
+for a sender with no completed settlements yet.
 
 **Parameters:**
 - `sender: Address` - Sender address
 
-**Returns:** `u32`
+**Returns:** `u32` — number of completed settlements (transaction count)
+
+**Units — what the counter is *not*:**
+- It is **not** a token amount and **not** a monetary value. The escrowed
+  `amount` (an `i128` in raw token units) is a completely separate quantity.
+- A single 1,000,000-unit escrow increments the counter by `1`, exactly like a
+  single 1-unit escrow. Ten 1-unit escrows increment it by `10`.
+- Consequently, tier thresholds are expressed in *settlement counts*: a tier at
+  `volume_threshold: 1_000` is reached on the sender's 1,000th completed
+  settlement, not when cumulative value reaches 1,000 tokens.
+
+**Settlement paths that increment the counter** (each successful payout of a
+sender's escrow adds exactly `1`):
+- `release_escrow` — direct release to the driver
+- `release_holdback_escrow` — recipient- or admin-driven holdback release
+- `release_expired_holdback` — permissionless release after the holdback window
+- `resolve_dispute` with `release_to_driver = true` — dispute resolved in the
+  driver's favour
+- `resolve_dispute_split` — dispute split; the sender's escrow is settled, so
+  the counter advances by one
+
+Refunds (`refund_escrow`, `reclaim_expired_escrow`) and dispute verdicts that
+return funds to the sender do **not** increment the counter — no payout was
+executed.
+
+**Worked example — when a threshold starts affecting fees:**
+
+Assume the base platform fee is `250` bps (2.5%) and the tier table is:
+
+| `volume_threshold` | `discount_bps` | Effective fee |
+|--------------------|----------------|---------------|
+| `0`                | `0`            | 250 bps (2.5%) |
+| `1_000`            | `100`          | 150 bps (1.5%) |
+| `10_000`           | `250`          | 0 bps (0%)     |
+
+A sender starts with `get_sender_volume(sender) == 0` and pays the 250 bps base
+fee. After 999 completed settlements the counter reads `999`, which is still
+below the `1_000` threshold, so the 1,000th settlement is **still charged the
+base 250 bps fee** — the counter is read before the settlement is applied. The
+counter becomes `1_000` once that settlement completes, so the **1,001st**
+settlement is the first one charged the discounted 150 bps fee.
+
+```rust
+// Before the 1,000th settlement:
+assert_eq!(escrow_contract.get_sender_volume(&sender), 999);
+// ... the 1,000th settlement executes at the base 250 bps fee ...
+assert_eq!(escrow_contract.get_sender_volume(&sender), 1_000);
+// The 1,001st settlement is the first to receive the 100 bps discount.
+```
+
+**Distinction from escrow amount:** `EscrowRecord.amount` records *how much
+value* is locked for one delivery; `get_sender_volume` records *how many*
+settlements that sender has completed. The two are independent — a sender with
+one large escrow and a sender with one tiny escrow both have a volume of `1`.
 
 #### `get_volume_tiers`
 Returns the configured volume-discount tier table as an ordered list of
@@ -1095,6 +1215,8 @@ Create a new delivery request.
 **Authorization:** Sender
 
 **Returns:** `DeliveryId`
+
+**Validation:** `origin` and `destination` must each contain 2–256 bytes.
 
 **Events:** `delivery_created`
 
@@ -1344,7 +1466,9 @@ delivery_contract.reclaim_delivery_expired_escrow(&delivery_id);
 #### `set_escrow_contract`
 Point the delivery contract at the escrow contract it should call. Unlike the
 escrow address supplied to `init`, this may be re-pointed later, which is how
-a redeployed escrow contract is adopted without redeploying deliveries.
+a redeployed escrow contract is adopted without redeploying deliveries. This
+call proposes a new address; the active address changes only after three days
+and a separate `confirm_escrow_contract` call.
 
 **Parameters:**
 - `admin: Address` - Admin address
@@ -1354,6 +1478,16 @@ a redeployed escrow contract is adopted without redeploying deliveries.
 
 **Errors:**
 - `Unauthorized` - Caller is not an admin
+
+**Events:** `escrow_contract_change_proposed`; confirmation emits the existing
+escrow-update event.
+
+#### `confirm_escrow_contract`
+Apply the pending escrow contract after its three-day review period.
+
+**Parameters:** none
+
+**Authorization:** Permissionless after the proposal's activation time
 
 **Notes:**
 - Existing escrows are unaffected; only the address used for future
@@ -1388,7 +1522,8 @@ state-mutating functions.
 | `InTransit` | `Delivered`, `Disputed`, `Cancelled` |
 | `Delivered` | `Disputed` |
 | `Disputed` | `Delivered` (only via dispute resolution) |
-| `Cancelled` | none (terminal) |
+| `Disputed` | `Resolved` (dispute resolution applies a refund, payout, or split) |
+| `Cancelled`, `Resolved` | none (terminal) |
 
 **Example:**
 ```rust
@@ -1425,7 +1560,8 @@ Update a delivery's metadata while it is still `Pending` and only by the origina
 **Errors:**
 - `Unauthorized` - Caller is not the sender
 - `InvalidState` - Delivery is not `Pending`
-- `InvalidMetadata` - The replacement metadata fails validation
+- `InvalidMetadata` - The replacement metadata fails validation, including when
+  `origin` or `destination` is shorter than 2 bytes or longer than 256 bytes
 - `DeliveryNotFound` - No delivery exists for this ID
 
 **Events:** `delivery_metadata_updated`
@@ -1448,6 +1584,7 @@ Return the delivery record, escrow record, and a synchronization flag for the sa
 - `InTransit` ↔ `Locked`
 - `Delivered` ↔ `Holdback` or `Released`
 - `Disputed` ↔ `Paused`
+- `Resolved` ↔ `Refunded`, `Released`, or `Split`
 - `Cancelled` ↔ `Refunded`
 
 #### `create_deliveries_batch`
@@ -1593,50 +1730,68 @@ Initialize the dispute resolution contract.
 - `admin: Address` - Initial admin address
 - `delivery_contract: Address` - Address of the delivery contract
 - `escrow_contract: Address` - Address of the escrow contract
-- `dispute_time_limit: u64` - Seconds after delivery within which a dispute may be raised (must be ≥ `MIN_DISPUTE_TIME_LIMIT`, 1 day)
-- `dispute_resolution_limit: u64` - Seconds a dispute may stay `Open` before any party may `force_resolve_dispute` (must be ≥ `MIN_DISPUTE_RESOLUTION_LIMIT`, 1 day)
+- `dispute_time_limit: u64` - Seconds after delivery within which a dispute may be raised (1 day to 365 days)
+- `dispute_resolution_limit: u64` - Seconds a dispute may stay `Open` before any party may `force_resolve_dispute` (1 day to 365 days)
 
 **Authorization:** Contract deployer
 
 **Errors:**
 - `AlreadyInitialized` - Contract has already been initialized
-- `InvalidState` - `dispute_time_limit` or `dispute_resolution_limit` is below its floor
+- `InvalidState` - Either dispute window is outside the 1-day to 365-day range
 
 ### Admin Operations
 
 #### `add_admin`
-Grant admin privileges to a new address.
+Propose or confirm adding a mediator. The first current admin call creates a
+pending proposal; a different current admin must call `add_admin` with the
+same nominee to approve it. During initial bootstrap, the nominated admin
+instead calls `accept_admin` to confirm the first addition.
 
 **Parameters:**
 - `caller: Address` - Current admin
 - `new_admin: Address` - Address to promote
 
-**Authorization:** Existing admin
+**Authorization:** Existing admin; approval must come from two distinct current admins except for the nominee-confirmed bootstrap
 
 **Errors:**
 - `Unauthorized` - Caller is not an admin
 - `LimitExceeded` - The admin roster already holds `MAX_ADMINS` (50) entries
+- `InvalidState` - The same admin attempts to approve their own proposal, or the nominee is already an admin
 
 **Example:**
 ```rust
-dispute_contract.add_admin(&current_admin, &new_admin);
+dispute_contract.add_admin(&first_admin, &new_admin); // proposal
+dispute_contract.add_admin(&second_admin, &new_admin); // confirmation
+```
+
+#### `accept_admin`
+Confirm a first additional mediator during initial bootstrap. The nominee must
+authorize the call, and this path is available only while the original admin
+is the sole current admin.
+
+```rust
+dispute_contract.add_admin(&initial_admin, &new_admin);
+dispute_contract.accept_admin(&new_admin);
 ```
 
 #### `remove_admin`
-Revoke admin privileges from an address.
+Propose or confirm removing a mediator. A different current admin must confirm
+the same removal using a second `remove_admin` call.
 
 **Parameters:**
 - `caller: Address` - Current admin performing the removal
 - `old_admin: Address` - Address to demote
 
-**Authorization:** Existing admin
+**Authorization:** Two distinct current admins
 
 **Errors:**
 - `Unauthorized` - Caller is not an admin
+- `InvalidState` - The target is not an admin, the final admin would be removed, or the same admin attempts to approve their own proposal
 
 **Example:**
 ```rust
-dispute_contract.remove_admin(&current_admin, &old_admin);
+dispute_contract.remove_admin(&first_admin, &old_admin); // proposal
+dispute_contract.remove_admin(&second_admin, &old_admin); // confirmation
 ```
 
 #### `set_identity_reputation_contract`
@@ -1736,7 +1891,7 @@ Set the dispute auto-resolution window.
 
 **Errors:**
 - `Unauthorized` - Caller is not an admin
-- `InvalidState` - `new_limit` is below `MIN_DISPUTE_RESOLUTION_LIMIT` (86400 seconds)
+- `InvalidState` - `new_limit` is outside 86400 to 31536000 seconds (1 day to 365 days)
 
 #### `update_dispute_time_limit`
 Update the post-delivery dispute window.
@@ -1749,7 +1904,7 @@ Update the post-delivery dispute window.
 
 **Errors:**
 - `Unauthorized` - Caller is not an admin
-- `InvalidState` - `new_limit` is below `MIN_DISPUTE_TIME_LIMIT` (86400 seconds)
+- `InvalidState` - `new_limit` is outside 86400 to 31536000 seconds (1 day to 365 days)
 
 ### Query Functions
 
@@ -1923,6 +2078,12 @@ Admin verdict: full refund to sender. Applies a reputation penalty to the driver
 
 **Authorization:** Admin only
 
+Escrows of at least 1,000,000 raw token units require two distinct admins to
+approve the same verdict. The first call records the proposed verdict without
+moving funds; a different admin must call the same resolution entry point with
+the same verdict to execute it. Lower-value escrow verdicts continue to execute
+on the first call.
+
 **Errors:**
 - `Unauthorized` - Caller is not an admin
 - `DeliveryNotFound` - No dispute exists for this delivery
@@ -2078,7 +2239,9 @@ Initialize the fleet management contract.
 - Resets the fleet counter to `0`
 
 #### `set_identity_contract`
-Configure the identity/reputation contract used for automatic driver profile creation on fleet registration.
+Propose the identity/reputation contract used for automatic driver profile
+creation on fleet registration. The active address remains unchanged until the
+three-day review period elapses and `confirm_identity_contract` is called.
 
 **Parameters:**
 - `admin: Address` - Admin address
@@ -2089,6 +2252,31 @@ Configure the identity/reputation contract used for automatic driver profile cre
 **Errors:**
 - `NotInitialized` - Contract has not been initialized
 - `Unauthorized` - Caller is not the stored admin
+
+**Pending value:** `get_pending_identity_contract`
+
+#### `confirm_identity_contract`
+Apply the pending identity contract after its three-day review period.
+
+**Parameters:** none
+
+**Authorization:** Permissionless after the proposal's activation time
+
+**Errors:** `NoPendingContractChange`, `ContractChangeTimelockNotElapsed`
+
+#### `set_escrow_contract`
+Propose the escrow contract used for fleet pause checks. It becomes active
+after three days and a separate `confirm_escrow_contract` call. The pending
+address is available through `get_pending_escrow_contract`.
+
+#### `confirm_escrow_contract`
+Apply the pending escrow contract after its three-day review period.
+
+**Parameters:** none
+
+**Authorization:** Permissionless after the proposal's activation time
+
+**Errors:** `NoPendingContractChange`, `ContractChangeTimelockNotElapsed`
 
 ### Fleet Operations
 
@@ -2123,6 +2311,26 @@ Retrieve the stored profile for a fleet.
 
 **Errors:**
 - `FleetNotFound` - No fleet with that ID exists
+
+#### `has_fleet`
+Check whether a fleet record exists without panicking (Issue #837).
+
+**Parameters:**
+- `fleet_id: FleetId` - Fleet identifier
+
+**Returns:** `bool` — `true` if a fleet with that ID exists (whether active or
+deactivated), `false` for an unknown ID
+
+**Authorization:** None required — read-only, no state mutation
+
+**Notes:**
+- Never panics for an unknown ID — use this to guard calls to `get_fleet`.
+- `get_fleet_roster` returns an empty vector for both an unknown fleet and an
+  existing fleet with no active drivers. Combine `has_fleet` with
+  `get_fleet_roster` (or `get_fleet_roster_generation`) to distinguish the two.
+- `get_fleet` behavior is unchanged: it still panics with `FleetNotFound` for
+  missing records.
+======
 
 #### `deactivate_fleet`
 Deactivate an active fleet. This is a terminal lifecycle step: new invitations are rejected and `get_payout_address` falls back to the driver's own address until a fleet is reactivated or replaced.
@@ -2165,7 +2373,7 @@ identity_reputation_contract.
   unaffected — those were fixed at escrow creation time.
 
 #### `admin_reassign_fleet_owner`
-Emergency recovery path for a compromised fleet-owner key. Only the protocol admin may call this.
+Propose an emergency reassignment for a compromised fleet-owner key. The reassignment does not take effect until the proposed address separately accepts it.
 
 **Parameters:**
 - `admin: Address` - Contract admin
@@ -2179,14 +2387,52 @@ Emergency recovery path for a compromised fleet-owner key. Only the protocol adm
 - `Unauthorized` - Caller is not the admin
 
 **State Changes:**
+- Stores the pending new owner without changing the fleet profile.
+- Re-proposing replaces the pending target.
+
+**Events:** `fleet_owner_reassignment_proposed`
+
+#### `accept_fleet_owner_reassignment`
+Accept a pending admin-proposed owner reassignment. Only the exact proposed address may accept, and it must authorize the call.
+
+**Parameters:**
+- `new_owner: Address` - Proposed new owner (must sign)
+- `fleet_id: FleetId` - Fleet identifier
+
+**State Changes:**
 - Updates `profile.owner` to `new_owner`
 - Resets `profile.signers` to `[new_owner]` with `signature_threshold = 1`
-- Bypasses the normal fleet-owner timelock flow and the owner's own authorization path
+- Clears any pending treasury update from the prior owner
+- Removes the pending reassignment
 
 **Events:** `fleet_owner_reassigned`
 
 #### `admin_force_update_treasury`
 Emergency override that replaces the fleet treasury without waiting for the owner's timelock. This bypasses the normal owner-initiated treasury-change flow and clears any pending owner-side update so it cannot overwrite the emergency address later.
+
+**Scope — existing vs. future escrows (important):**
+- **Future escrows:** any escrow created *after* this call snapshots the new
+  treasury into its `EscrowPayoutAddress` at creation time, so its driver
+  payout is routed to the emergency treasury.
+- **Existing escrows:** escrows that already exist keep the
+  `EscrowPayoutAddress` recorded when they were created. `payout_driver`
+  honours that snapshot and does **not** re-read the fleet treasury, so this
+  call does **not** redirect payouts for already-funded escrows. It is not an
+  immediate redirect of in-flight payouts.
+
+**Identifying existing snapshotted payouts:** read each escrow record and
+inspect its stored `EscrowPayoutAddress` (the destination captured at creation)
+rather than the fleet profile's current `treasury`. Escrows whose snapshot
+still points at the old treasury will continue paying the old treasury until
+they settle; only escrows created after the emergency update carry the new
+address.
+
+```rust
+// Existing escrows keep their creation-time snapshot:
+let escrow = escrow_contract.get_escrow(&delivery_id);
+// escrow.payout_address is the destination payout_driver will honour,
+// even if fleet_management_contract.get_fleet(&fleet_id).treasury changed.
+```
 
 **Parameters:**
 - `admin: Address` - Contract admin
@@ -2351,6 +2597,30 @@ Return a page of the active roster of drivers for a fleet.
 
 **Notes:** The roster is stored as individually keyed entries, so unbounded enumeration would exceed Soroban's ledger read-entry limits for large fleets (Issue #442). Iterate `offset` in `limit`-sized steps to page through the full roster.
 
+**Consistency across pages (Issue #836):** Removing a driver swaps the last
+roster member into the vacated slot, so the roster order can change between
+page reads. Read `get_fleet_roster_generation(fleet_id)` before the first page
+and again after each page; if the generation changed, the pages describe
+different snapshots and enumeration must be restarted from `offset = 0`.
+
+#### `get_fleet_roster_generation`
+Return the current roster generation for a fleet (Issue #836).
+
+**Parameters:**
+- `fleet_id: FleetId` - Fleet identifier
+
+**Returns:** `u64` — a monotonically increasing counter that is incremented on
+every membership change (invite accepted, driver removed, invite cancelled)
+
+**Authorization:** None required — read-only, no state mutation
+
+**Notes:**
+- Use this to detect membership changes between paginated `get_fleet_roster`
+  calls. If the generation differs from the value observed when enumeration
+  started, discard the collected pages and restart from `offset = 0`.
+- Returns `0` for a fleet that has never had a membership change, and for an
+  unknown fleet ID (use `has_fleet` to distinguish the two).
+
 #### `configure_signers`
 Configure the signer set and signature threshold for a fleet.
 
@@ -2387,6 +2657,13 @@ Return the address the escrow contract should route funds to for a given driver 
 - `fleet_id: FleetId` - Fleet identifier
 
 **Returns:** `Address` — the fleet treasury if the driver is an active member; otherwise the driver's own address
+
+**Note on timing:** this value is consulted when an escrow is *created* and
+stored as the escrow's `EscrowPayoutAddress` snapshot. `payout_driver` honours
+that snapshot at settlement time, so later fleet treasury changes (including
+`admin_force_update_treasury`) affect only escrows created afterwards. See
+[`admin_force_update_treasury`](#admin_force_update_treasury) for how to
+identify existing snapshotted payouts.
 
 ---
 
@@ -2496,7 +2773,9 @@ Return the configured reputation reward structure.
 **Returns:** `ReputationConfig`
 
 #### `set_delivery_contract`
-Set the address of the delivery contract that may call into reputation updates.
+Propose the delivery contract address allowed to call reputation updates. The
+active address changes only after three days and a separate
+`confirm_delivery_contract` call.
 
 **Parameters:**
 - `admin: Address` - Admin address (must sign)
@@ -2507,7 +2786,15 @@ Set the address of the delivery contract that may call into reputation updates.
 **Errors:**
 - `Unauthorized` - Caller is not the stored admin
 
-**Events:** `delivery_contract_updated` - `(admin, delivery_contract)`
+**Events:** `delivery_contract_change_proposed`; confirmation emits
+`delivery_contract_updated` - `(admin, delivery_contract)`
+
+#### `confirm_delivery_contract`
+Apply the pending delivery contract after its three-day review period.
+
+**Parameters:** none
+
+**Authorization:** Permissionless after the proposal's activation time
 
 #### `set_dispute_contract`
 Set the address of the dispute-resolution contract that may authorize reputation changes.
@@ -2590,7 +2877,7 @@ Suspend a registered driver. Sets `DriverProfile.status` to `DriverStatus::Suspe
 The profile record is **never deleted** — all history (reputation score,
 deliveries completed, KYC status) is preserved. This prevents a suspended
 driver from calling `register_driver` again to obtain a clean slate, since
-that function panics when a profile already exists.
+that function is idempotent and returns the existing profile unchanged.
 
 > **Note:** Gating `assign_driver` on driver suspension status is a deliberate
 > follow-up task in `delivery_contract` and is out of scope here.
@@ -2661,16 +2948,20 @@ let suspended: bool = identity_contract.is_driver_suspended(&driver);
 
 #### `register_driver`
 Register a new driver profile with a starting reputation score of 50.
+Idempotent: if a profile already exists for this address, the existing
+profile is returned unchanged (no event, no state mutation), mirroring
+`register_user`. This means a suspended driver cannot reset their score by
+re-registering, and cross-contract callers do not need defensive
+pre-checks to avoid an `AlreadyInitialized` panic.
 
 **Parameters:**
 - `driver: Address` - Driver address (must sign)
 
 **Authorization:** Driver (must sign)
 
-**Errors:**
-- `AlreadyInitialized` - A profile already exists for this address
+**Returns:** `DriverProfile` — the newly created profile, or the existing one
 
-**Events:** `driver_registered`
+**Events:** `driver_registered` (first registration only)
 
 **State Changes:**
 - Creates `DriverProfile` with `reputation_score = 50`, `deliveries_completed = 0`, `kyc_verified = false`
@@ -2681,19 +2972,17 @@ identity_contract.register_driver(&driver);
 ```
 
 #### `register_user`
-Register a new user (sender/recipient) profile.
+Register a new user (sender/recipient) profile. Idempotent: if a profile
+already exists for this address, the existing profile is returned unchanged.
 
 **Parameters:**
 - `user: Address` - User address (must sign)
 
 **Authorization:** User (must sign)
 
-**Returns:** `UserProfile`
+**Returns:** `UserProfile` — the newly created profile, or the existing one
 
-**Errors:**
-- `AlreadyInitialized` - A profile already exists for this address
-
-**Events:** `user_registered`
+**Events:** `user_registered` (first registration only)
 
 #### `get_driver_profile`
 Retrieve a driver's profile.
@@ -2751,6 +3040,7 @@ Increase a driver's reputation score after a successful delivery.
 - `NotInitialized` - Contract addresses not configured
 - `Unauthorized` - Caller is not an authorized contract
 - `ProviderNotFound` - Driver profile does not exist
+- `InvalidState` - Driver is suspended (reputation is frozen until reinstatement)
 
 **Events:** `reputation_increased`
 
@@ -2758,6 +3048,7 @@ Increase a driver's reputation score after a successful delivery.
 - Adds base 5 points + 3 for heavy cargo (>5 000 g) + 2 for fragile cargo
 - Caps `reputation_score` at 100
 - Increments `deliveries_completed`
+- Rejected with `InvalidState` while the driver is suspended
 
 **Example:**
 ```rust
@@ -2789,6 +3080,8 @@ Decrease a driver's reputation score following a dispute resolved in the sender'
 
 **State Changes:**
 - Decreases `reputation_score` by `points`, flooring at 0 (saturating subtraction)
+- Deliberately **not** gated on driver suspension — penalties must still land
+  while a driver is suspended (only reputation _increases_ freeze on suspension)
 
 **Example:**
 ```rust
@@ -2816,12 +3109,14 @@ the delivery is later confirmed).
 **Errors:**
 - `Unauthorized` - Caller is not an authorized contract
 - `ProviderNotFound` - Driver profile does not exist
+- `InvalidState` - Driver is suspended (reputation is frozen until reinstatement)
 
 **Events:** `reputation_awarded`
 
 **State Changes:**
 - Increases `reputation_score` by `points`, capped at 100
 - Leaves `deliveries_completed` unchanged
+- Rejected with `InvalidState` while the driver is suspended
 
 **Example:**
 ```rust
@@ -2866,13 +3161,15 @@ Check whether a driver's reputation score meets the enterprise threshold (≥ 75
 
 ## Settlement Contract
 
-> **Phase 3 — Stub implementation.** The Settlement contract is deployed but its
-> functions are not yet implemented. Function signatures and intended behaviour
-> are documented here for integrator reference; the bodies will be filled in
-> during Phase 3 development.
-
 Handles cross-border currency swaps during escrow release, allowing drivers to
-receive payment in their preferred asset via the Stellar DEX or liquidity pools.
+receive payment in their preferred asset via an admin-configured swap router.
+The configured router must implement `swap_exact_tokens_for_tokens` with
+`(caller, from_token, to_token, recipient, amount, min_amount_out)` arguments
+and return the actual `amount_out`. It must consume the approved source amount
+and deliver output directly to `recipient`. The escrow funds the settlement
+contract immediately before invoking the swap. Swaps must execute before the
+provided deadline, which is capped at 300 seconds after the current ledger
+timestamp.
 
 ### Initialization
 
@@ -2884,9 +3181,21 @@ Initialize the settlement contract.
 
 **Authorization:** Admin (must sign)
 
-> **Note:** Phase 3 stub — no state is persisted yet.
-
 ### Query Functions
+
+#### `set_swap_router`
+Configure the trusted swap router.
+
+**Parameters:**
+- `admin: Address` - Contract administrator (must sign)
+- `router: Address` - Router implementing the swap interface described above
+
+**Authorization:** Admin (must sign)
+
+#### `get_swap_router`
+Return the configured swap router, if one has been set.
+
+**Returns:** `Option<Address>`
 
 #### `get_driver_preference`
 Return the driver's preferred asset for payment, if one has been set.
@@ -2894,9 +3203,38 @@ Return the driver's preferred asset for payment, if one has been set.
 **Parameters:**
 - `_driver: Address` - Driver address
 
-**Returns:** `Option<Address>`
+**Returns:** `Option<Address>` — the preferred payout token, or `None` when no
+preference is set
 
-> **Note:** Phase 3 stub — always returns `None`.
+**Timing — preferences are read at settlement time, not at funding time:**
+`payout_driver` queries `get_driver_preference` when the escrow is *settled*,
+rather than snapshotting the preferred asset when the escrow is funded. A
+preference change therefore affects **already-funded escrows** that have not yet
+settled. This differs from the fleet treasury destination, which *is*
+snapshotted into `EscrowPayoutAddress` at escrow creation and is unaffected by
+later fleet changes.
+
+**Funded-before-change example:**
+1. A sender funds an escrow for driver D while D's preference is `None` (or
+   `USDC`).
+2. Before the escrow settles, D sets their preference to `EURC`.
+3. When the escrow settles, `payout_driver` reads the *current* preference and
+   pays out in `EURC` — the change applies to the escrow that was funded before
+   the change.
+
+**Default-token path:** when `get_driver_preference` returns `None`, the payout
+uses the protocol's default token (the escrow's configured token) with no swap.
+Clearing a preference (setting it back to `None`) therefore returns the driver
+to the default-token path for all subsequent settlements, including escrows
+funded while a preference was set.
+
+**Interaction with fleet treasury routing:** asset selection and destination
+routing are independent. The *destination* (fleet treasury vs. the driver's own
+address) is fixed by the `EscrowPayoutAddress` snapshot taken at escrow
+creation, while the *asset* is chosen at settlement time from the driver's
+current preference. A preference change alters which token is paid but never
+changes where it is sent; a fleet treasury change alters future destinations
+but never changes the asset.
 
 ### Settlement Operations
 
@@ -2909,16 +3247,25 @@ Intended to integrate with the Stellar DEX or a liquidity pool to convert
 
 **Parameters:**
 - `caller: Address` - Authorized caller (must sign)
-- `_from_token: Address` - Source token contract address
-- `_to_token: Address` - Target token contract address
-- `_recipient: Address` - Address receiving the swapped funds
-- `_amount: i128` - Amount of `from_token` to swap
-- `_min_amount_out: i128` - Minimum acceptable output (slippage guard)
+- `from_token: Address` - Source token contract address
+- `to_token: Address` - Target token contract address
+- `recipient: Address` - Address receiving the swapped funds
+- `amount: i128` - Amount of `from_token` to swap
+- `min_amount_out: i128` - Minimum acceptable output (slippage guard)
+- `deadline: u64` - Unix timestamp after which the swap must be rejected; must
+  be no more than 300 seconds after the current ledger timestamp
 
 **Authorization:** Caller (must sign)
 
-> **Note:** Phase 3 stub — no swap is performed.
-**Returns:** `Address` — fleet treasury if active, else driver's own address
+**Errors:**
+- `SwapRouterNotConfigured` - No router has been configured.
+- `InvalidSwapParameters` - Amount, token pair, or minimum output is invalid.
+- `InsufficientSwapBalance` - Settlement does not hold the requested input.
+- `SwapOutputBelowMinimum` - Router output is below `min_amount_out`.
+- `SwapInputNotConsumed` - Router did not consume the exact approved input.
+- `InvalidSwapDeadline` - Deadline is expired or exceeds the 300-second window.
+
+**Returns:** `()`
 
 #### `get_driver_fleet_status`
 Get driver's status in a fleet.
@@ -2941,6 +3288,10 @@ Get a page of drivers in a fleet (both pending and active).
 
 **Returns:** `Vec<Address>` — list of driver addresses for the requested page
 
+**Notes:** Membership changes can reorder the roster between page reads. Read
+`get_fleet_roster_generation(fleet_id)` before and after each page and restart
+enumeration from `offset = 0` if the generation changed (Issue #836).
+
 ---
 
 ## Shared Types
@@ -2956,15 +3307,17 @@ pub enum DeliveryStatus {
     Delivered,  // Recipient confirmed
     Disputed,   // Under dispute resolution
     Cancelled,  // Cancelled by sender
+    Resolved,   // Dispute outcome applied to escrow
 }
 ```
 
 **Valid Transitions:**
 - Pending → Active, Cancelled
 - Active → InTransit, Disputed, Cancelled
-- InTransit → Delivered, Disputed
-- Disputed → Delivered, Cancelled
-- Delivered, Cancelled → (terminal states)
+- InTransit → Delivered, Disputed, Cancelled
+- Delivered → Disputed
+- Disputed → Delivered (via dispute resolution), Resolved (via refund, payout, or split)
+- Cancelled, Resolved → (terminal states)
 
 #### `EscrowState`
 ```rust
@@ -3019,6 +3372,12 @@ pub struct EscrowRecord {
 }
 ```
 
+`amount` is the escrowed value in raw token units (`i128`) and is unrelated to
+[`get_sender_volume`](#get_sender_volume), which counts completed settlements
+(`u32`). The payout destination recorded at creation (`EscrowPayoutAddress`) is
+honoured by `payout_driver` at settlement time and is not rewritten by later
+fleet treasury updates.
+
 #### `DeliveryMetadata`
 ```rust
 pub struct DeliveryMetadata {
@@ -3031,6 +3390,58 @@ pub struct DeliveryMetadata {
 }
 ```
 
+### Delivery Metadata Visibility
+
+`DeliveryMetadata` is written directly into persistent contract storage by
+`create_delivery` and `create_deliveries_batch`. **Every field is publicly
+readable from ledger state** — anyone can call `get_delivery` or inspect the
+ledger, so none of these values may be treated as confidential application
+fields.
+
+| Field | Written on chain | Visibility |
+|-------|------------------|------------|
+| `delivery_id` | Yes | Public |
+| `origin` | Yes | Public |
+| `destination` | Yes | Public |
+| `cargo_description` (`weight_grams`, `category`, `fragile`) | Yes | Public |
+| `created_at` | Yes | Public |
+| `estimated_delivery` | Yes | Public |
+
+**Off-chain reference boundaries:** Store only non-sensitive references on
+chain (for example, hashed or opaque location IDs) and keep detailed street
+addresses, recipient contact details, and other personal data in your own
+off-chain system. The on-chain `origin` and `destination` strings must still be
+2–256 bytes, so an opaque reference such as `"loc:9f2c1a"` satisfies validation
+without disclosing the real address.
+
+**Example — non-sensitive references:**
+```rust
+use shared_types::{DeliveryMetadata, CargoDescriptor, CargoCategory};
+
+// Detailed addresses live in the application's off-chain database, keyed by
+// these opaque references. Only the references are written on chain.
+let metadata = DeliveryMetadata {
+    delivery_id: 1,
+    origin: String::from_str(&env, "loc:9f2c1a"),      // opaque pickup reference
+    destination: String::from_str(&env, "loc:4b7e02"), // opaque drop-off reference
+    cargo_description: CargoDescriptor {
+        weight_grams: 50000,
+        category: CargoCategory::Electronics,
+        fragile: true,
+    },
+    created_at: env.ledger().timestamp(),
+    estimated_delivery: env.ledger().timestamp() + 86400 * 3,
+};
+
+let delivery_id = delivery_contract.create_delivery(&sender, &recipient, &metadata);
+```
+
+**Deletion does not erase history:** Deleting local application data or
+off-chain records does not erase historical ledger data. Values written to
+persistent contract storage remain readable from the ledger (and from any
+event-replay index built from it) for as long as the ledger history is
+retained. Treat anything placed in `DeliveryMetadata` as permanently public.
+
 #### `CargoDescriptor`
 ```rust
 pub struct CargoDescriptor {
@@ -3039,6 +3450,9 @@ pub struct CargoDescriptor {
     pub fragile: bool,
 }
 ```
+
+`CargoDescriptor::has_valid_weight()` accepts inclusive weights from 1 gram through
+1,000,000 grams (1,000 kg); delivery metadata validation uses the same method.
 
 #### `DriverProfile`
 ```rust
@@ -3067,6 +3481,7 @@ pub enum FaniLabError {
     ProviderNotFound = 9,       // Driver not found
     ProtocolPaused = 11,        // Protocol paused, fund movements halted
     LimitExceeded = 12,         // A bounded collection is already at its max length
+    TimelockNotElapsed = 13,    // A timelocked operation was attempted too early
 }
 ```
 

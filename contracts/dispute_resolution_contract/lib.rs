@@ -3,7 +3,7 @@
 use shared_types::{
     events, ttl, DeliveryId, DeliveryStatus, DisputeRaisedEvent, DisputeResolvedPayoutEvent,
     DisputeResolvedRefundEvent, DisputeResolvedSplitEvent, EscrowRecord, EscrowStatus,
-    FaniLabError,
+    FaniLabError, PendingPeerContractChange,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype, panic_with_error, Address, BytesN, Env, IntoVal, Symbol,
@@ -47,13 +47,12 @@ const _: () = {
 };
 
 const MIN_DISPUTE_TIME_LIMIT: u64 = 86400; // 1 day in seconds
+const MAX_DISPUTE_WINDOW: u64 = 365 * 24 * 60 * 60; // 1 year
 
 /// Lower bound for the dispute *resolution* window (the delay before any party
 /// may `force_resolve_dispute`). Mirrors `MIN_DISPUTE_TIME_LIMIT`: parties must
 /// always have at least a day to reach a verdict before the automatic fallback
-/// split can be forced. No upper bound is imposed — an over-long window only
-/// delays a safety-valve fallback and creates no attack surface for the trusted
-/// admin, so bounding it further would add friction without protection.
+/// split can be forced. Both dispute windows are capped at one year.
 const MIN_DISPUTE_RESOLUTION_LIMIT: u64 = 86400; // 1 day in seconds
 
 /// Maximum number of evidence hashes a single party may attach to one dispute.
@@ -105,6 +104,16 @@ pub enum DisputeStatus {
 /// party that submitted it. Storing the submitter (rather than a bare hash)
 /// makes the per-party quota enforceable and gives an on-chain audit trail of
 /// who supplied which hash.
+///
+/// `hash` is an **opaque, caller-chosen 32-byte digest** of an off-chain
+/// evidence document. The contract does not interpret, re-hash, or validate the
+/// preimage; it only stores the digest and rejects a byte-identical duplicate
+/// from the same submitter. Independent parties that want their digests to
+/// match must therefore agree on the same convention out of band — see the
+/// versioned evidence hashing convention documented in
+/// `docs/protocol/delivery-protocol.md` (Issue #838). The evidence document
+/// itself (photos, signatures, chat logs, etc.) always stays off chain; only
+/// this digest is recorded.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceEntry {
@@ -132,12 +141,21 @@ pub struct DisputeCase {
 pub enum DataKey {
     Admin(Address),
     AdminList,
+    PendingAdminAdd(Address),
+    PendingAdminRemove(Address),
     DeliveryContract,
     EscrowContract,
+    PendingDeliveryContract,
+    PendingEscrowContract,
     IdentityReputationContract,
     DisputeTimeLimit,
     DisputeResolutionLimit,
     Dispute(DeliveryId),
+    /// Snapshot of the force-resolution deadline captured when the dispute was
+    /// opened (Issue #828). Later changes to `DisputeResolutionLimit` apply only
+    /// to disputes opened afterwards.
+    ResolutionDeadline(DeliveryId),
+    PendingResolution(DeliveryId),
     DisputeReputationPenalty,
     DisputeReputationReward,
     DisputeSplitPenalty,
@@ -146,6 +164,33 @@ pub enum DataKey {
     DisputeIndex(u32),
     /// Total number of disputes ever recorded (monotonically increasing).
     DisputeIndexLen,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResolutionVerdict {
+    RefundSender,
+    PayDriver,
+    Split(u32),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingResolution {
+    approver: Address,
+    verdict: ResolutionVerdict,
+}
+
+/// Public, read-only view of a pending high-value resolution approval
+/// (Issue #831). Exposes the proposed verdict, the split basis points when the
+/// verdict is `Split(bps)`, and the first approver so a second mediator (or any
+/// observer) can inspect the complete proposed action before co-signing.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingResolutionView {
+    pub approver: Address,
+    pub verdict: ResolutionVerdict,
+    pub split_bps: Option<u32>,
 }
 
 /// Number of dispute IDs stored per index page.  Matches the paging
@@ -187,7 +232,7 @@ impl DisputeResolutionContract {
     /// `escrow_contract::resolve_dispute`'s own guard remains the
     /// authoritative check; this is a fail-fast layer with one implementation
     /// shared by all three entry points.
-    fn require_escrow_paused(env: &Env, delivery_id: DeliveryId) {
+    fn require_escrow_paused(env: &Env, delivery_id: DeliveryId) -> EscrowRecord {
         let escrow_addr: Address = env
             .storage()
             .instance()
@@ -201,6 +246,54 @@ impl DisputeResolutionContract {
         if escrow.status != EscrowStatus::Paused {
             panic_with_error!(env, FaniLabError::InvalidState);
         }
+        escrow
+    }
+
+    fn require_resolution_approval(
+        env: &Env,
+        caller: &Address,
+        delivery_id: DeliveryId,
+        escrow_amount: i128,
+        verdict: ResolutionVerdict,
+    ) -> bool {
+        if escrow_amount < HIGH_VALUE_DISPUTE_THRESHOLD {
+            return true;
+        }
+
+        let key = DataKey::PendingResolution(delivery_id);
+        if let Some(pending) = env.storage().persistent().get::<_, PendingResolution>(&key) {
+            if pending.verdict == verdict
+                && pending.approver != *caller
+                && DisputeResolutionContract::is_admin(env.clone(), pending.approver)
+            {
+                env.storage().persistent().remove(&key);
+                return true;
+            }
+        }
+
+        // A competing verdict (or a re-proposal by the same/another admin)
+        // replaces the stored pending entry so observers can always inspect the
+        // most recent proposal through `get_pending_resolution` (Issue #831).
+        env.storage().persistent().set(
+            &key,
+            &PendingResolution {
+                approver: caller.clone(),
+                verdict: verdict.clone(),
+            },
+        );
+        env.storage().persistent().extend_ttl(
+            &key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (
+                Symbol::new(env, "resolution_approval_requested"),
+                delivery_id,
+            ),
+            (caller.clone(), escrow_amount, verdict),
+        );
+        false
     }
 }
 
@@ -222,10 +315,11 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::AlreadyInitialized);
         }
         admin.require_auth();
-        if dispute_time_limit < MIN_DISPUTE_TIME_LIMIT {
+        if !(MIN_DISPUTE_TIME_LIMIT..=MAX_DISPUTE_WINDOW).contains(&dispute_time_limit) {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
-        if dispute_resolution_limit < MIN_DISPUTE_RESOLUTION_LIMIT {
+        if !(MIN_DISPUTE_RESOLUTION_LIMIT..=MAX_DISPUTE_WINDOW).contains(&dispute_resolution_limit)
+        {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
         env.storage()
@@ -271,21 +365,80 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::LimitExceeded);
         }
 
-        env.storage()
-            .instance()
-            .set(&DataKey::Admin(new_admin.clone()), &true);
+        if Self::is_admin(env.clone(), new_admin.clone()) {
+            panic_with_error!(&env, FaniLabError::InvalidState);
+        }
 
-        if !admin_list.iter().any(|a| a == new_admin) {
+        let key = DataKey::PendingAdminAdd(new_admin.clone());
+        if let Some(proposer) = env.storage().instance().get::<_, Address>(&key) {
+            if proposer == caller {
+                panic_with_error!(&env, FaniLabError::InvalidState);
+            }
+            if !Self::is_admin(env.clone(), proposer) {
+                env.storage().instance().set(&key, &caller);
+                env.events().publish(
+                    (Symbol::new(&env, "admin_add_proposed"),),
+                    (caller, new_admin),
+                );
+                return;
+            }
+            env.storage().instance().remove(&key);
             admin_list.push_back(new_admin.clone());
             env.storage()
                 .instance()
+                .set(&DataKey::Admin(new_admin.clone()), &true);
+            env.storage()
+                .instance()
                 .set(&DataKey::AdminList, &admin_list);
+            env.events()
+                .publish((Symbol::new(&env, "admin_added"),), (caller, new_admin));
+        } else {
+            env.storage().instance().set(&key, &caller);
+            env.events().publish(
+                (Symbol::new(&env, "admin_add_proposed"),),
+                (caller, new_admin),
+            );
+        }
+    }
+
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn accept_admin(env: Env, new_admin: Address) {
+        new_admin.require_auth();
+        let key = DataKey::PendingAdminAdd(new_admin.clone());
+        let proposer = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::InvalidState));
+        let admin_list: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::AdminList)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        // The initial administrator cannot obtain an existing co-signature.
+        // Require the proposed administrator's own acceptance for this
+        // one-time bootstrap path; all later additions need two current admins.
+        if admin_list.len() != 1
+            || admin_list.get(0) != Some(proposer.clone())
+            || !Self::is_admin(env.clone(), proposer.clone())
+            || Self::is_admin(env.clone(), new_admin.clone())
+            || admin_list.len() >= MAX_ADMINS
+        {
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
-        // Issue #212: emit a roster-change event so the remaining admins and
-        // any off-chain monitoring can detect additions immediately.
+        let mut updated_admin_list = admin_list;
+        updated_admin_list.push_back(new_admin.clone());
+        env.storage().instance().remove(&key);
+        env.storage()
+            .instance()
+            .set(&DataKey::Admin(new_admin.clone()), &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminList, &updated_admin_list);
         env.events()
-            .publish((Symbol::new(&env, "admin_added"),), (caller, new_admin));
+            .publish((Symbol::new(&env, "admin_added"),), (proposer, new_admin));
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -308,33 +461,60 @@ impl DisputeResolutionContract {
             }
         }
 
+        // The target must actually be on the roster.  Without this guard,
+        // removing a non-member would filter nothing out, rewrite the
+        // unchanged list, drop a DataKey::Admin flag that was never set, and
+        // publish an `admin_removed` event for a removal that never happened.
+        if new_list.len() == admin_list.len() {
+            panic_with_error!(&env, FaniLabError::InvalidState);
+        }
+
         // Removing the last admin would permanently brick governance — no one
         // would be left who could call add_admin to recover.
         if new_list.is_empty() {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
-        // Issue #212: a single admin must not be able to consolidate the
-        // roster down to only themselves in one uninterrupted sequence.
-        // Reducing the roster to exactly one admin is therefore permitted
-        // only when the caller is removing themselves (a deliberate
-        // step-down); an admin removing a *different* admin may never leave
-        // itself as the sole remaining admin. Legitimate removals still work
-        // while at least one other admin remains, and a full hand-off is done
-        // by adding the successor first and then stepping down.
-        if new_list.len() == 1 && old_admin != caller {
-            panic_with_error!(&env, FaniLabError::InvalidState);
+        let key = DataKey::PendingAdminRemove(old_admin.clone());
+        if let Some(proposer) = env.storage().instance().get::<_, Address>(&key) {
+            if proposer == caller {
+                panic_with_error!(&env, FaniLabError::InvalidState);
+            }
+            if !Self::is_admin(env.clone(), proposer) {
+                env.storage().instance().set(&key, &caller);
+                env.events().publish(
+                    (Symbol::new(&env, "admin_remove_proposed"),),
+                    (caller, old_admin),
+                );
+                return;
+            }
+
+            let mut new_list = Vec::new(&env);
+            for admin in admin_list.iter() {
+                if admin != old_admin {
+                    new_list.push_back(admin);
+                }
+            }
+
+            if new_list.is_empty() {
+                panic_with_error!(&env, FaniLabError::InvalidState);
+            }
+
+            env.storage().instance().remove(&key);
+            env.storage()
+                .instance()
+                .remove(&DataKey::Admin(old_admin.clone()));
+            env.storage().instance().set(&DataKey::AdminList, &new_list);
+
+            env.events()
+                .publish((Symbol::new(&env, "admin_removed"),), (caller, old_admin));
+        } else {
+            env.storage().instance().set(&key, &caller);
+            env.events().publish(
+                (Symbol::new(&env, "admin_remove_proposed"),),
+                (caller, old_admin),
+            );
         }
-
-        env.storage()
-            .instance()
-            .remove(&DataKey::Admin(old_admin.clone()));
-        env.storage().instance().set(&DataKey::AdminList, &new_list);
-
-        // Issue #212: emit a roster-change event identifying the caller and
-        // the removed address for the remaining admins / off-chain monitors.
-        env.events()
-            .publish((Symbol::new(&env, "admin_removed"),), (caller, old_admin));
     }
 
     pub fn is_admin(env: Env, admin: Address) -> bool {
@@ -365,7 +545,8 @@ impl DisputeResolutionContract {
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized))
     }
 
-    /// Repoint the delivery contract this contract escalates to (Issue #438).
+    /// Propose a new delivery contract address. It takes effect after a
+    /// three-day review period and separate confirmation (Issue #438).
     ///
     /// Without this setter the address supplied to `init` was frozen for the
     /// lifetime of the deployment: any upgrade of the delivery contract forced
@@ -378,33 +559,98 @@ impl DisputeResolutionContract {
         if !Self::is_admin(env.clone(), caller.clone()) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingDeliveryContract,
+            &PendingPeerContractChange {
+                address: delivery_contract.clone(),
+                proposed_by: caller.clone(),
+                activates_at,
+            },
+        );
         env.storage()
             .instance()
             .set(&DataKey::DeliveryContract, &delivery_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         // #382 precedent: emit an event so off-chain indexers can track when
-        // this contract pointer is updated by an admin.
+        // this contract pointer is proposed by an admin.
         env.events().publish(
-            (Symbol::new(&env, "delivery_contract_set"),),
-            (caller, delivery_contract),
+            (Symbol::new(&env, "delivery_contract_change_proposed"),),
+            (caller, delivery_contract, activates_at),
         );
     }
 
-    /// Repoint the escrow contract this contract freezes funds in and resolves
-    /// disputes against. Admin-only, for the same reasons and with the same
-    /// rationale as `set_delivery_contract` (Issue #438).
+    pub fn confirm_delivery_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, FaniLabError::ContractChangeTimelockNotElapsed);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::DeliveryContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDeliveryContract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
+        env.events().publish(
+            (Symbol::new(&env, "delivery_contract_set"),),
+            (pending.proposed_by, pending.address),
+        );
+    }
+
+    pub fn get_pending_delivery_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
+    }
+
+    /// Propose an escrow contract address. The address takes effect after a
+    /// three-day review period and separate confirmation.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn set_escrow_contract(env: Env, caller: Address, escrow_contract: Address) {
         caller.require_auth();
         if !Self::is_admin(env.clone(), caller.clone()) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingEscrowContract,
+            &PendingPeerContractChange {
+                address: escrow_contract.clone(),
+                proposed_by: caller.clone(),
+                activates_at,
+            },
+        );
         env.storage()
             .instance()
             .set(&DataKey::EscrowContract, &escrow_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         env.events().publish(
             (Symbol::new(&env, "escrow_contract_set"),),
-            (caller, escrow_contract),
+            (caller, escrow_contract, activates_at),
         );
+    }
+
+    pub fn get_pending_escrow_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingEscrowContract)
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -420,6 +666,9 @@ impl DisputeResolutionContract {
         env.storage()
             .instance()
             .set(&DataKey::IdentityReputationContract, &reputation_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         // #382: emit event so off-chain indexers can track when this critical
         // contract pointer is updated by an admin.
         env.events().publish(
@@ -458,6 +707,9 @@ impl DisputeResolutionContract {
         env.storage()
             .instance()
             .set(&DataKey::DisputeReputationPenalty, &penalty);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         env.events().publish(
             (Symbol::new(&env, "dispute_penalty_updated"),),
             (caller, old_penalty, penalty),
@@ -489,6 +741,9 @@ impl DisputeResolutionContract {
         env.storage()
             .instance()
             .set(&DataKey::DisputeReputationReward, &reward);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         env.events().publish(
             (Symbol::new(&env, "dispute_reward_updated"),),
             (caller, old_reward, reward),
@@ -519,6 +774,9 @@ impl DisputeResolutionContract {
         env.storage()
             .instance()
             .set(&DataKey::DisputeSplitPenalty, &penalty);
+        env.storage()
+            .instance()
+            .extend_ttl(ttl::LEDGER_TTL_THRESHOLD, ttl::LEDGER_TTL_EXTEND_TO);
         env.events().publish(
             (Symbol::new(&env, "dispute_split_penalty_updated"),),
             (caller, old_penalty, penalty),
@@ -548,7 +806,7 @@ impl DisputeResolutionContract {
         // Same floor init enforces: never let the resolution window drop below
         // one day, or a dispute could be force-resolved out from under the
         // parties before they have any chance to reach a verdict.
-        if new_limit < MIN_DISPUTE_RESOLUTION_LIMIT {
+        if !(MIN_DISPUTE_RESOLUTION_LIMIT..=MAX_DISPUTE_WINDOW).contains(&new_limit) {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let old_limit = Self::get_dispute_resolution_limit(env.clone());
@@ -572,7 +830,7 @@ impl DisputeResolutionContract {
         // The one-day floor is an invariant, not just a construction-time check:
         // enforce it here too, or an admin could set it to 0 and close the
         // post-delivery dispute window for every delivery in a single call.
-        if new_limit < MIN_DISPUTE_TIME_LIMIT {
+        if !(MIN_DISPUTE_TIME_LIMIT..=MAX_DISPUTE_WINDOW).contains(&new_limit) {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let old_limit = Self::get_dispute_time_limit(env.clone());
@@ -660,10 +918,11 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::DuplicateDelivery);
         }
 
+        let raised_at = env.ledger().timestamp();
         let dispute = DisputeCase {
             delivery_id,
             status: DisputeStatus::Open,
-            raised_at: env.ledger().timestamp(),
+            raised_at,
             raised_by: caller.clone(),
             evidence_hashes: Vec::new(&env),
             resolved_at: None,
@@ -673,6 +932,21 @@ impl DisputeResolutionContract {
         env.storage().persistent().set(&dispute_key, &dispute);
         env.storage().persistent().extend_ttl(
             &dispute_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+
+        // Issue #828: snapshot the force-resolution deadline at dispute-open
+        // time so later changes to `DisputeResolutionLimit` affect only
+        // disputes opened afterwards.
+        let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+        let deadline_key = DataKey::ResolutionDeadline(delivery_id);
+        env.storage().persistent().set(
+            &deadline_key,
+            &raised_at.saturating_add(resolution_limit),
+        );
+        env.storage().persistent().extend_ttl(
+            &deadline_key,
             ttl::LEDGER_TTL_THRESHOLD,
             ttl::LEDGER_TTL_EXTEND_TO,
         );
@@ -695,6 +969,16 @@ impl DisputeResolutionContract {
         );
     }
 
+    /// Attach a 32-byte evidence digest to an open dispute.
+    ///
+    /// `evidence_hash` is treated as an **opaque caller-chosen digest**: the
+    /// contract stores the 32 bytes as supplied and performs no canonicalization
+    /// or hashing of its own. The only semantic check is duplicate detection —
+    /// the same submitter may not record the same 32 bytes twice for one
+    /// dispute. Interoperable derivation of the digest (byte encoding,
+    /// canonicalization, algorithm) is specified off chain in
+    /// `docs/protocol/delivery-protocol.md` (Issue #838); the underlying
+    /// evidence document is never stored on chain.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn add_evidence_hash(
         env: Env,
@@ -785,7 +1069,16 @@ impl DisputeResolutionContract {
 
         // Issue #211: reject a non-Paused escrow before any state mutation or
         // cross-contract side effect (the reputation adjustment below).
-        Self::require_escrow_paused(&env, delivery_id);
+        let escrow = Self::require_escrow_paused(&env, delivery_id);
+        if !Self::require_resolution_approval(
+            &env,
+            &caller,
+            delivery_id,
+            escrow.amount,
+            ResolutionVerdict::RefundSender,
+        ) {
+            return;
+        }
 
         dispute.status = DisputeStatus::ResolvedRefund;
         dispute.resolved_at = Some(env.ledger().timestamp());
@@ -834,7 +1127,7 @@ impl DisputeResolutionContract {
             &Symbol::new(&env, "resolve_dispute"),
             soroban_sdk::vec![
                 &env,
-                caller.into_val(&env),
+                env.current_contract_address().into_val(&env),
                 u64::from(delivery_id).into_val(&env),
                 false.into_val(&env),
             ],
@@ -893,14 +1186,31 @@ impl DisputeResolutionContract {
         // sender_amount > record.amount, draining the protocol's pooled
         // balance into the sender address. Fail fast in the dispute contract
         // so the escrow state is never touched when the input is invalid.
-        if sender_share_bps > 10000 {
+        //
+        // The endpoints 0 and 10000 are rejected as well: a 0% sender share
+        // pays everything to the driver (identical to
+        // `resolve_dispute_pay_driver`) and a 100% sender share refunds
+        // everything to the sender (identical to
+        // `resolve_dispute_refund_sender`), yet routing them through split
+        // would still apply the split reputation penalty to the driver.
+        // Callers must use the dedicated entry point for those outcomes.
+        if sender_share_bps == 0 || sender_share_bps >= 10000 {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
         // Issue #211: reject a non-Paused escrow before any state mutation or
         // cross-contract side effect, via the same shared precondition used by
         // the other two resolution entry points.
-        Self::require_escrow_paused(&env, delivery_id);
+        let escrow = Self::require_escrow_paused(&env, delivery_id);
+        if !Self::require_resolution_approval(
+            &env,
+            &caller,
+            delivery_id,
+            escrow.amount,
+            ResolutionVerdict::Split(sender_share_bps),
+        ) {
+            return;
+        }
 
         dispute.status = DisputeStatus::Split;
         dispute.resolved_at = Some(env.ledger().timestamp());
@@ -945,7 +1255,7 @@ impl DisputeResolutionContract {
             &Symbol::new(&env, "resolve_dispute_split"),
             soroban_sdk::vec![
                 &env,
-                caller.into_val(&env),
+                env.current_contract_address().into_val(&env),
                 u64::from(delivery_id).into_val(&env),
                 sender_share_bps.into_val(&env),
             ],
@@ -993,7 +1303,16 @@ impl DisputeResolutionContract {
 
         // Issue #211: reject a non-Paused escrow before any state mutation or
         // cross-contract side effect (the reputation adjustment below).
-        Self::require_escrow_paused(&env, delivery_id);
+        let escrow = Self::require_escrow_paused(&env, delivery_id);
+        if !Self::require_resolution_approval(
+            &env,
+            &caller,
+            delivery_id,
+            escrow.amount,
+            ResolutionVerdict::PayDriver,
+        ) {
+            return;
+        }
 
         dispute.status = DisputeStatus::ResolvedPayout;
         dispute.resolved_at = Some(env.ledger().timestamp());
@@ -1013,7 +1332,7 @@ impl DisputeResolutionContract {
             &Symbol::new(&env, "resolve_dispute"),
             soroban_sdk::vec![
                 &env,
-                caller.into_val(&env),
+                env.current_contract_address().into_val(&env),
                 u64::from(delivery_id).into_val(&env),
                 true.into_val(&env),
             ],
@@ -1107,10 +1426,31 @@ impl DisputeResolutionContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
 
-        // Check 3: Verify the resolution window has elapsed
-        let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+        // Check 3: Verify the resolution window has elapsed.
+        //
+        // Issue #828: the deadline is the one snapshotted when the dispute was
+        // opened, so a later `set_dispute_resolution_limit` cannot retroactively
+        // shorten or extend the recovery time of an already-waiting dispute.
+        // Disputes created before this snapshot existed fall back to
+        // `raised_at + current limit`, and that derived deadline is persisted on
+        // first read so subsequent configuration changes cannot move it either.
         let current_time = env.ledger().timestamp();
-        if current_time <= dispute.raised_at.saturating_add(resolution_limit) {
+        let deadline_key = DataKey::ResolutionDeadline(delivery_id);
+        let deadline: u64 = match env.storage().persistent().get::<_, u64>(&deadline_key) {
+            Some(stored) => stored,
+            None => {
+                let resolution_limit = Self::get_dispute_resolution_limit(env.clone());
+                let derived = dispute.raised_at.saturating_add(resolution_limit);
+                env.storage().persistent().set(&deadline_key, &derived);
+                env.storage().persistent().extend_ttl(
+                    &deadline_key,
+                    ttl::LEDGER_TTL_THRESHOLD,
+                    ttl::LEDGER_TTL_EXTEND_TO,
+                );
+                derived
+            }
+        };
+        if current_time <= deadline {
             panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
@@ -1262,6 +1602,33 @@ impl DisputeResolutionContract {
             .persistent()
             .get(&dispute_key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::DeliveryNotFound))
+    }
+
+    /// Read-only view of the pending high-value resolution approval for a
+    /// dispute (Issue #831). Returns `None` when no approval is pending — i.e.
+    /// before any proposal, after the second admin co-signs and the resolution
+    /// completes, or after the pending entry has been replaced and consumed.
+    /// When present, the view exposes the proposed verdict, the split basis
+    /// points for a `Split` verdict, and the first approver.
+    pub fn get_pending_resolution(
+        env: Env,
+        delivery_id: DeliveryId,
+    ) -> Option<PendingResolutionView> {
+        let key = DataKey::PendingResolution(delivery_id);
+        env.storage()
+            .persistent()
+            .get::<_, PendingResolution>(&key)
+            .map(|pending| {
+                let split_bps = match pending.verdict {
+                    ResolutionVerdict::Split(bps) => Some(bps),
+                    _ => None,
+                };
+                PendingResolutionView {
+                    approver: pending.approver,
+                    verdict: pending.verdict,
+                    split_bps,
+                }
+            })
     }
 }
 

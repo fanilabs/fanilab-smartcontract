@@ -4,6 +4,12 @@ import { Keypair } from '@stellar/stellar-sdk';
  * Common types shared across FaniLab smart contracts
  */
 
+/**
+ * A Rust `u64` timestamp, represented as a `bigint` so values above
+ * `Number.MAX_SAFE_INTEGER` (2^53 - 1) are preserved losslessly.
+ */
+export type U64Timestamp = bigint;
+
 export enum EscrowStatus {
   Locked = 'Locked',
   Holdback = 'Holdback',
@@ -62,17 +68,17 @@ export interface EscrowRecord {
   token: string;
   amount: bigint;
   status: EscrowStatus;
-  createdAt: number;
-  expiresAt?: number;
+  createdAt: U64Timestamp;
+  expiresAt?: U64Timestamp;
   disputedBy?: string;
-  disputedAt?: number;
+  disputedAt?: U64Timestamp;
   fleetId?: bigint;
   /**
    * Timestamp at which the escrow entered the `Holdback` state, used together
    * with the configured holdback window to decide when
    * `release_expired_holdback` becomes available.
    */
-  holdbackStartedAt?: number;
+  holdbackStartedAt?: U64Timestamp;
 }
 
 export interface PartyAddresses {
@@ -85,7 +91,7 @@ export interface DriverProfile {
   address: string;
   deliveriesCompleted: number;
   reputationScore: number;
-  registeredAt: number;
+  registeredAt: U64Timestamp;
   kycVerified: boolean;
   /**
    * Lifecycle status of the driver, mirroring the contract's `DriverStatus`.
@@ -96,7 +102,7 @@ export interface DriverProfile {
 
 export interface UserProfile {
   address: string;
-  registeredAt: number;
+  registeredAt: U64Timestamp;
 }
 
 export interface ReputationConfig {
@@ -117,7 +123,7 @@ export interface FleetProfile {
 
 export interface PendingTreasuryChange {
   treasury: string;
-  activatesAt: number;
+  activatesAt: U64Timestamp;
 }
 
 export interface EvidenceEntry {
@@ -128,10 +134,10 @@ export interface EvidenceEntry {
 export interface DisputeCase {
   deliveryId: bigint;
   status: DisputeStatus;
-  raisedAt: number;
+  raisedAt: U64Timestamp;
   raisedBy: string;
   evidenceHashes: EvidenceEntry[];
-  resolvedAt?: number;
+  resolvedAt?: U64Timestamp;
   resolvedBy?: string;
 }
 
@@ -151,13 +157,43 @@ export const ErrorCodes = {
   ProviderNotFound: 9,
   ProtocolPaused: 11,
   LimitExceeded: 12,
+  TimelockNotElapsed: 13,
 } as const;
 
 export interface ContractInvokeOptions {
+  /**
+   * Explicit invocation mode. `simulate` never submits a transaction;
+   * `submit` requires a signer. Defaults to `submit` when a signer is set and
+   * `simulate` otherwise.
+   */
+  mode?: 'simulate' | 'submit';
+  /** Return an `InvocationReceipt` (hash, ledger, result) for write calls. */
+  returnReceipt?: boolean;
   networkPassphrase?: string;
   serverUrl?: string;
+  /** Allow plain HTTP RPC endpoints (HTTPS is required by default). */
+  allowInsecureHttp?: boolean;
+  /** Override the network's maximum entry TTL in ledgers. */
+  networkMaxTtlLedgers?: number;
+  /** Maximum submission attempts for transient `TRY_AGAIN_LATER` responses. */
+  submissionMaxAttempts?: number;
+  /** Base delay, in milliseconds, between submission retries. */
+  submissionRetryDelayMs?: number;
+  /** RPC request timeout in milliseconds. */
   timeout?: number;
   timeoutSeconds?: number;
+  /** Initial delay between transaction status polls, in milliseconds. */
+  pollingIntervalMs?: number;
+  /** Maximum delay between transaction status polls, in milliseconds. */
+  pollingMaxIntervalMs?: number;
+  /** Maximum time to wait for a submitted transaction, in milliseconds. */
+  pollingTimeoutMs?: number;
+  /** Abort an in-progress transaction status wait. */
+  signal?: AbortSignal;
+  /** Extend persistent storage entries whose remaining TTL is at or below this ledger count. */
+  ttlThresholdLedgers?: number;
+  /** Minimum TTL, in ledgers, for entries selected for extension. */
+  ttlExtendToLedgers?: number;
   fee?: string;
   sourceAccount?: string;
   signer?: Keypair;

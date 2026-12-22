@@ -702,6 +702,10 @@ pub enum EscrowError {
     /// A batch operation (`create_escrows_batch`) exceeded `MAX_BATCH_SIZE`.
     BatchTooLarge = 12,
     InvalidSlippageTolerance = 13,
+    /// `confirm_settlement_contract` was called but no proposal is pending.
+    NoPendingContractChange = 14,
+    /// `confirm_settlement_contract` was called before the timelock elapsed.
+    ContractChangeTimelockNotElapsed = 15,
 }
 
 #[contracttype]

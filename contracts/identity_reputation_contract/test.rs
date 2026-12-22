@@ -1430,3 +1430,312 @@ fn test_register_driver_emits_event_with_kyc_and_score() {
     assert!(!profile.kyc_verified);
     assert_eq!(profile.reputation_score, INITIAL_REPUTATION_SCORE);
 }
+
+// ── Issue #832: applied score deltas in reputation events ───────────────────
+
+/// Decode the most recent reputation event payload into its
+/// `(points, applied_delta, previous_score, new_score)` fields.
+fn last_reputation_event(env: &Env) -> (u32, i64, u32, u32) {
+    let (_, data) = last_event(env);
+    let payload: ReputationEventData =
+        ReputationEventData::try_from_val(env, &data).expect("failed to decode reputation event");
+    (
+        payload.points,
+        payload.applied_delta,
+        payload.previous_score,
+        payload.new_score,
+    )
+}
+
+/// Awarding at the ceiling: the requested points are preserved, but the
+/// applied delta is zero and before/after scores are both `MAX_REPUTATION`.
+#[test]
+fn test_award_at_ceiling_reports_zero_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Drive the score to the ceiling first.
+    client.award_reputation(&dispute_contract, &driver, &u32::MAX);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        MAX_REPUTATION
+    );
+
+    // Now award again while already at the ceiling.
+    client.award_reputation(&dispute_contract, &driver, &25u32);
+    assert_last_topic(&env, "reputation_awarded");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 25);
+    assert_eq!(applied_delta, 0);
+    assert_eq!(previous_score, MAX_REPUTATION);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        new_score
+    );
+}
+
+/// Penalizing at the floor: the requested points are preserved, but the
+/// applied delta is zero and before/after scores are both zero.
+#[test]
+fn test_penalty_at_floor_reports_zero_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Drive the score to the floor first.
+    client.decrease_reputation(&dispute_contract, &driver, &u32::MAX);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 0);
+
+    // Now penalize again while already at the floor.
+    client.decrease_reputation(&dispute_contract, &driver, &30u32);
+    assert_last_topic(&env, "reputation_decreased");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 30);
+    assert_eq!(applied_delta, 0);
+    assert_eq!(previous_score, 0);
+    assert_eq!(new_score, 0);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, new_score);
+}
+
+/// Partial clamp: only the remaining headroom is applied, while the requested
+/// points are still reported verbatim.
+#[test]
+fn test_partial_clamp_reports_applied_delta() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    // Start at 50; request +80 → only +50 is applied.
+    client.award_reputation(&dispute_contract, &driver, &80u32);
+    assert_last_topic(&env, "reputation_awarded");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 80);
+    assert_eq!(applied_delta, 50);
+    assert_eq!(previous_score, 50);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(
+        client.get_driver_profile(&driver).reputation_score,
+        new_score
+    );
+
+    // Partial clamp on the way down: from 100, request -130 → only -100 applied.
+    client.decrease_reputation(&dispute_contract, &driver, &130u32);
+    assert_last_topic(&env, "reputation_decreased");
+
+    let (points, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(points, 130);
+    assert_eq!(applied_delta, -100);
+    assert_eq!(previous_score, MAX_REPUTATION);
+    assert_eq!(new_score, 0);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, new_score);
+}
+
+// ── Issue #967: SDK event compatibility fixture ──────────────────────────────
+//
+// This test exercises the real `register_user` emission path with deterministic
+// inputs, asserts the decoded Val shape, and prints the event's topics and data
+// as base64-encoded Stellar XDR so the bytes can be captured into
+// `sdk/typescript/fixtures/events/user_registered.json`.
+//
+// To (re)generate the fixture's XDR bytes:
+//   cargo test -p identity_reputation_contract --lib fixture_user_registered_event_xdr -- --nocapture
+// then copy the base64 strings printed between FIXTURE_JSON_BEGIN /
+// FIXTURE_JSON_END into the matching fields of the fixture JSON file and flip
+// `generated` to `true`. See `sdk/typescript/fixtures/events/README.md`.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+#[cfg(test)]
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #967 — `register_user` emits `user_registered` as
+/// `UserRegisteredEvent { user }`. The event data is a named struct encoded
+/// as an `ScVal::Map` with a single `user` key, decoded as `{ user: string }`
+/// by `scValToNative`.
+#[test]
+fn fixture_user_registered_event_xdr() {
+    let (env, _, client, _, _) = setup();
+    let user = Address::generate(&env);
+
+    client.register_user(&user);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "user_registered"));
+
+    let decoded: UserRegisteredEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.user, user);
+
+    print_event_fixture_xdr(&env, "user_registered.json");
+}
+
+/// Event-derived scores stay consistent with contract state across a sequence
+/// of clamped and unclamped mutations.
+#[test]
+fn test_event_derived_scores_match_contract_state() {
+    let (env, _, client, delivery_contract, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    let mut expected = client.get_driver_profile(&driver).reputation_score;
+
+    // Unclamped increase (+5).
+    client.increase_reputation(&delivery_contract, &driver, &1u64, &1000u32, &false);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, expected + 5);
+    assert_eq!(applied_delta, 5);
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+
+    // Clamped increase to the ceiling.
+    client.award_reputation(&dispute_contract, &driver, &u32::MAX);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, MAX_REPUTATION);
+    assert_eq!(applied_delta, (MAX_REPUTATION - expected) as i64);
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+
+    // Clamped decrease to the floor.
+    client.decrease_reputation(&dispute_contract, &driver, &u32::MAX);
+    let (_, applied_delta, previous_score, new_score) = last_reputation_event(&env);
+    assert_eq!(previous_score, expected);
+    assert_eq!(new_score, 0);
+    assert_eq!(applied_delta, -(expected as i64));
+    expected = new_score;
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, expected);
+}
+
+// ── Issues #968 / #969: SDK event compatibility fixture generators ──────────
+//
+// Each test below exercises the real emission path with deterministic inputs,
+// asserts the decoded Val shape (a real regression test independent of XDR
+// bytes), and prints the event's topics/data as base64 Stellar XDR between
+// machine-parseable markers for capture into the matching fixture JSON file
+// under `sdk/typescript/fixtures/events/`.
+//
+// To (re)generate a fixture's XDR bytes:
+//   cargo test -p identity_reputation_contract --lib <test_name> -- --nocapture
+// then copy the base64 strings printed between FIXTURE_JSON_BEGIN and
+// FIXTURE_JSON_END into the matching fields of the fixture file and flip
+// `generated` to `true`.  See `sdk/typescript/fixtures/events/README.md` for
+// the full format.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #968 — `update_driver_kyc_status` emits `kyc_status_updated` as
+/// `shared_types::KycStatusUpdatedEvent { driver, kyc_verified }`.
+/// Deterministic inputs: a freshly registered driver whose initial
+/// `kyc_verified` is `false`, updated to `true` by the admin.
+#[test]
+fn fixture_kyc_status_updated_event_xdr() {
+    let (env, admin, client, _, _) = setup();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert!(!client.get_driver_profile(&driver).kyc_verified);
+
+    client.update_driver_kyc_status(&admin, &driver, &true);
+    assert!(client.get_driver_profile(&driver).kyc_verified);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "kyc_status_updated"));
+    let decoded: KycStatusUpdatedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert!(decoded.kyc_verified);
+
+    print_event_fixture_xdr(&env, "kyc_status_updated.json");
+}
+
+/// Issue #969 — `increase_reputation` emits `reputation_increased` as
+/// `shared_types::ReputationIncreasedEvent { driver, delivery_id, points,
+/// applied_delta, previous_score, new_score }`.
+/// Deterministic inputs: a freshly registered driver (starting score 50),
+/// delivery_id=1, weight_grams=1000 (below the 5000 g heavy-cargo threshold),
+/// fragile=false, default ReputationConfig (base_points=5) → points=5,
+/// applied_delta=5, previous_score=50, new_score=55.
+#[test]
+fn fixture_reputation_increased_event_xdr() {
+    let (env, _, client, delivery_contract, _) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 50);
+
+    client.increase_reputation(&delivery_contract, &driver, &1u64, &1000u32, &false);
+
+    let profile = client.get_driver_profile(&driver);
+    assert_eq!(profile.reputation_score, 55);
+    assert_eq!(profile.deliveries_completed, 1);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "reputation_increased"));
+    let decoded: ReputationIncreasedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.points, 5);
+    assert_eq!(decoded.applied_delta, 5);
+    assert_eq!(decoded.previous_score, 50);
+    assert_eq!(decoded.new_score, 55);
+
+    print_event_fixture_xdr(&env, "reputation_increased.json");
+}

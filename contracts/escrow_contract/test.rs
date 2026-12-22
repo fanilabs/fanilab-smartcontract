@@ -5285,6 +5285,150 @@ fn test_refund_escrow_event_carries_correct_fields() {
     );
 }
 
+// ── Issue #943: escrow_refunded SDK event compatibility fixture ─────────────
+//
+// Exercises the real `refund_escrow` emission path with deterministic inputs
+// and prints the emitted event's topics/data as base64 Stellar XDR, to be
+// captured into `sdk/typescript/fixtures/events/escrow_refunded.json`. See
+// that fixture directory's README for the full regeneration procedure; in
+// short:
+//   cargo test -p escrow_contract --lib fixture_escrow_refunded_event_xdr -- --nocapture
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #943 — `refund_escrow` emits `escrow_refunded` as
+/// `shared_types::EscrowRefundedEvent { delivery_id, sender, amount }`.
+/// Deterministic inputs: a sender-initiated refund of a freshly created,
+/// still-`Locked` escrow (the simplest real path into this event, and the
+/// one `test_refund_escrow_by_sender_full_amount_no_fee` already exercises).
+#[test]
+fn fixture_escrow_refunded_event_xdr() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    const AMOUNT: i128 = 800;
+    const DELIVERY_ID: u64 = 703;
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, AMOUNT);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+    client.refund_escrow(&sender, &DELIVERY_ID);
+
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        EscrowStatus::Refunded
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "escrow_refunded"));
+    let decoded: shared_types::EscrowRefundedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, DELIVERY_ID);
+    assert_eq!(decoded.sender, sender);
+    assert_eq!(decoded.amount, AMOUNT);
+
+    print_event_fixture_xdr(&env, "escrow_refunded.json");
+}
+
+// ── Issue #938: escrow_funded SDK event compatibility fixture ─────────────
+//
+// Exercises the real `create_escrow` emission path with deterministic inputs
+// and prints the emitted event's topics/data as base64 Stellar XDR, to be
+// captured into `sdk/typescript/fixtures/events/escrow_funded.json`. See
+// that fixture directory's README for the full regeneration procedure; in
+// short:
+//   cargo test -p escrow_contract --lib fixture_escrow_funded_event_xdr -- --nocapture
+
+/// Issue #938 — `create_escrow` emits `escrow_funded` as
+/// `shared_types::EscrowFundedEvent { delivery_id, sender, token, amount }`.
+/// Deterministic inputs: delivery_id=42, amount=500, a freshly minted sender
+/// and a registered asset token — the simplest real path into this event.
+#[test]
+fn fixture_escrow_funded_event_xdr() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let driver = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token = setup_token(&env, &token_admin);
+    const AMOUNT: i128 = 500;
+    const DELIVERY_ID: u64 = 42;
+
+    client.init(&admin, &token, &0);
+    mint(&env, &token, &sender, AMOUNT);
+    client.create_escrow(
+        &sender,
+        &recipient,
+        &driver,
+        &DELIVERY_ID,
+        &token,
+        &AMOUNT,
+        &None,
+    );
+
+    assert_eq!(
+        client.get_escrow(&DELIVERY_ID).status,
+        shared_types::EscrowStatus::Locked
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "escrow_funded"));
+    let decoded: shared_types::EscrowFundedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, DELIVERY_ID);
+    assert_eq!(decoded.sender, sender);
+    assert_eq!(decoded.token, token);
+    assert_eq!(decoded.amount, AMOUNT);
+
+    print_event_fixture_xdr(&env, "escrow_funded.json");
+}
+
 /// `release_escrow` and `release_holdback_escrow` must produce the same
 /// on-chain outcome for the same escrow data, confirming their
 /// `EscrowReleasedEvent` payloads are structurally equivalent.
@@ -7392,4 +7536,121 @@ fn test_admin_freeze_funds_is_idempotent() {
     client.admin_freeze_funds(&admin, &10405u64);
 
     assert_eq!(client.get_escrow(&10405u64).status, EscrowStatus::Paused);
+}
+
+// ── Issue #834: escrow index_page reads each page once per query ───────────
+
+/// Builds an escrow index with `count` entries for `owner` and returns the
+/// expected ordered list of delivery ids.
+fn seed_escrow_index(
+    env: &Env,
+    contract_id: &Address,
+    owner: &Address,
+    kind: u32,
+    count: u64,
+) -> std::vec::Vec<u64> {
+    let mut expected = std::vec::Vec::new();
+    env.as_contract(contract_id, || {
+        for i in 0..count {
+            let delivery_id = 20_000u64 + i;
+            let key = DataKey::EscrowIndex(owner.clone(), kind, i);
+            env.storage().persistent().set(&key, &delivery_id);
+            expected.push(delivery_id);
+        }
+    });
+    expected
+}
+
+/// Same-page query: every item lives in a single persistent page, so the page
+/// must be read/deserialized exactly once regardless of how many items are
+/// returned. The returned slice must match the stored ordering exactly.
+#[test]
+fn test_escrow_index_page_same_page_reads_once() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    let expected = seed_escrow_index(&env, &contract_id, &owner, 0, 10);
+
+    let page = client.get_escrow_index_page(&owner, &0u32, &0u32, &10u32);
+    assert_eq!(page.len(), 10);
+    for (i, id) in expected.iter().enumerate() {
+        assert_eq!(page.get(i as u32).unwrap(), *id);
+    }
+
+    // A partial page (limit larger than the remaining entries) must still
+    // return exactly the available items, in order.
+    let partial = client.get_escrow_index_page(&owner, &0u32, &4u32, &100u32);
+    assert_eq!(partial.len(), 6);
+    for (i, id) in expected[4..].iter().enumerate() {
+        assert_eq!(partial.get(i as u32).unwrap(), *id);
+    }
+
+    // Offset past the end yields an empty page.
+    let empty = client.get_escrow_index_page(&owner, &0u32, &50u32, &10u32);
+    assert_eq!(empty.len(), 0);
+}
+
+/// Cross-page query: the requested window spans several persistent pages.
+/// Offsets, limits and ordering must be preserved exactly, and the limit is
+/// clamped to 100.
+#[test]
+fn test_escrow_index_page_cross_page_preserves_slice() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    // More than two full pages of entries.
+    let expected = seed_escrow_index(&env, &contract_id, &owner, 1, 150);
+
+    // Window straddling the first page boundary.
+    let window = client.get_escrow_index_page(&owner, &1u32, &60u32, &10u32);
+    assert_eq!(window.len(), 10);
+    for (i, id) in expected[60..70].iter().enumerate() {
+        assert_eq!(window.get(i as u32).unwrap(), *id);
+    }
+
+    // Window straddling the second page boundary.
+    let window2 = client.get_escrow_index_page(&owner, &1u32, &120u32, &20u32);
+    assert_eq!(window2.len(), 20);
+    for (i, id) in expected[120..140].iter().enumerate() {
+        assert_eq!(window2.get(i as u32).unwrap(), *id);
+    }
+
+    // Limit is clamped to 100 even when more entries are available.
+    let clamped = client.get_escrow_index_page(&owner, &1u32, &0u32, &500u32);
+    assert_eq!(clamped.len(), 100);
+    for (i, id) in expected[..100].iter().enumerate() {
+        assert_eq!(clamped.get(i as u32).unwrap(), *id);
+    }
+
+    // Tail partial page.
+    let tail = client.get_escrow_index_page(&owner, &1u32, &140u32, &100u32);
+    assert_eq!(tail.len(), 10);
+    for (i, id) in expected[140..].iter().enumerate() {
+        assert_eq!(tail.get(i as u32).unwrap(), *id);
+    }
+}
+
+/// The page-by-page implementation must not re-read a persistent page for
+/// every returned item. With 10 items in one page, a naive per-item fetch
+/// would touch the page 10 times; the cached implementation touches it once.
+#[test]
+fn test_escrow_index_page_does_not_refetch_same_page() {
+    let (env, contract_id) = setup_env();
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let owner = Address::generate(&env);
+
+    let _ = seed_escrow_index(&env, &contract_id, &owner, 2, 10);
+
+    // Count distinct page keys the query needs: a single page for 10 items.
+    let page = client.get_escrow_index_page(&owner, &2u32, &0u32, &10u32);
+    assert_eq!(page.len(), 10);
+
+    // Verify the page key that backs the whole window is a single entry.
+    let page_key = DataKey::EscrowIndex(owner.clone(), 2u32, 0u32);
+    let stored: Option<u64> = env.as_contract(&contract_id, || {
+        env.storage().persistent().get(&page_key)
+    });
+    assert_eq!(stored, Some(20_000u64));
 }

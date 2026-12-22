@@ -298,3 +298,21 @@ Get the current platform fee in basis points.
 
 ##### `getAdmin(): Promise<string>`
 Get the admin addr
+
+### Sender Volume and Payout Asset Preference
+
+#### Sender volume is a completed-settlement count
+
+`getSenderVolume(sender)` returns a `u32` counter of **completed settlements**, not token value. Each successful settlement increments the sender's counter by one, regardless of the escrow amount or token. Tier thresholds are compared against this count, so a sender with many small settlements can reach a higher tier than a sender with a single large settlement.
+
+The escrow `amount` (in token units) and the sender volume counter are independent: changing the escrow amount does not change the sender volume, and the sender volume does not affect the escrow amount. Current fee economics are unchanged — the counter only determines which tier applies.
+
+#### Payout asset preference is resolved at settlement time
+
+The preferred payout asset is **not** snapshotted when an escrow is funded. Instead, the settlement path queries `get_driver_preference` at settlement time. This means a preference change made after an escrow is funded can affect that already-funded escrow.
+
+Example: a driver funds an escrow while their preference is set to token A, then changes their preference to token B before settlement. At settlement, the driver is paid in token B, not token A.
+
+If no preference is set (or the preference has been cleared), settlement falls back to the default token configured for the escrow/settlement path. To clear a preference, call the preference-clearing method on the settlement client so the driver reverts to the default-token path.
+
+Fleet treasury routing is separate: the fleet treasury destination is snapshotted when the escrow is funded, while the payout asset is queried at settlement. If a driver belongs to a fleet, the snapshotted treasury destination determines where funds are routed, and the settlement-time asset preference determines which asset is used.

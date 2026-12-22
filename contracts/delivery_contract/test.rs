@@ -4,7 +4,7 @@ use super::*;
 use proptest::prelude::*;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger as _},
-    xdr, Address, Env, IntoVal, String, Symbol, TryFromVal, Val,
+    xdr, Address, Env, IntoVal, String, Symbol, TryFromVal, TryIntoVal, Val,
 };
 
 proptest! {
@@ -658,6 +658,153 @@ fn test_get_deliveries_page_rejects_unknown_kind() {
         Err(Ok(err)) => assert_eq!(err, DeliveryError::InvalidIndexKind.into()),
         _ => panic!("Expected DeliveryError::InvalidIndexKind"),
     }
+}
+
+// ── Issue #834: delivery index page reads ────────────────────────────────────
+
+/// Creates `count` deliveries for `shipper`/`recipient` and returns their IDs
+/// in creation order (which is the order the secondary indexes preserve).
+fn seed_deliveries(
+    env: &Env,
+    client: &DeliveryContractClient,
+    shipper: &Address,
+    recipient: &Address,
+    count: u64,
+) -> std::vec::Vec<DeliveryId> {
+    let mut ids = std::vec::Vec::new();
+    for i in 0..count {
+        ids.push(client.create_delivery(shipper, recipient, &get_test_metadata(env, i + 1)));
+    }
+    ids
+}
+
+#[test]
+fn test_get_deliveries_page_single_page_slice_and_ordering() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _escrow_id, _) = setup_full(&env);
+    let ids = seed_deliveries(&env, &client, &shipper, &recipient, 5);
+
+    // Full single page: every item, in creation order.
+    let all = client.get_deliveries_page(&shipper, &0, &0, &10);
+    assert_eq!(all.len(), 5);
+    for (i, expected) in ids.iter().enumerate() {
+        assert_eq!(all.get(i as u32), Some(*expected));
+    }
+
+    // Offset within the same page preserves ordering.
+    let tail = client.get_deliveries_page(&shipper, &0, &2, &10);
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail.get(0), Some(ids[2]));
+    assert_eq!(tail.get(1), Some(ids[3]));
+    assert_eq!(tail.get(2), Some(ids[4]));
+
+    // Limit truncates the slice without changing its start.
+    let limited = client.get_deliveries_page(&shipper, &0, &1, &2);
+    assert_eq!(limited.len(), 2);
+    assert_eq!(limited.get(0), Some(ids[1]));
+    assert_eq!(limited.get(1), Some(ids[2]));
+
+    // Offset past the end yields an empty page, not a panic.
+    let past_end = client.get_deliveries_page(&shipper, &0, &99, &10);
+    assert_eq!(past_end.len(), 0);
+
+    // Recipient index mirrors the sender index for this fixture.
+    let recipient_page = client.get_deliveries_page(&recipient, &1, &0, &10);
+    assert_eq!(recipient_page.len(), 5);
+    for (i, expected) in ids.iter().enumerate() {
+        assert_eq!(recipient_page.get(i as u32), Some(*expected));
+    }
+}
+
+#[test]
+fn test_get_deliveries_page_cross_page_slices_and_partial_page() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _escrow_id, _) = setup_full(&env);
+    // More items than a single index page holds, so queries span pages.
+    let count = (super::INDEX_PAGE_SIZE as u64) * 2 + 3;
+    let ids = seed_deliveries(&env, &client, &shipper, &recipient, count);
+
+    // A query that starts in the first page and ends in the second.
+    let start = super::INDEX_PAGE_SIZE - 2;
+    let limit = 5u32;
+    let span = client.get_deliveries_page(&shipper, &0, &start, &limit);
+    assert_eq!(span.len(), limit);
+    for i in 0..limit {
+        assert_eq!(
+            span.get(i),
+            Some(ids[(start + i) as usize]),
+            "cross-page slice must preserve ordering at index {i}"
+        );
+    }
+
+    // A query that starts in the second page and ends in the partial third.
+    let start = super::INDEX_PAGE_SIZE + 1;
+    let limit = super::INDEX_PAGE_SIZE + 5;
+    let partial = client.get_deliveries_page(&shipper, &0, &start, &limit);
+    let expected_len = (count - start as u64) as u32;
+    assert_eq!(partial.len(), expected_len);
+    for i in 0..expected_len {
+        assert_eq!(
+            partial.get(i),
+            Some(ids[(start + i) as usize]),
+            "partial-page slice must preserve ordering at index {i}"
+        );
+    }
+
+    // A limit that runs past the end of the index is clamped, not padded.
+    let clamped = client.get_deliveries_page(&shipper, &0, &(count as u32 - 1), &10);
+    assert_eq!(clamped.len(), 1);
+    assert_eq!(clamped.get(0), Some(ids[ids.len() - 1]));
+
+    // The recipient index returns the same cross-page slice.
+    let recipient_span = client.get_deliveries_page(&recipient, &1, &start, &limit);
+    assert_eq!(recipient_span.len(), expected_len);
+    for i in 0..expected_len {
+        assert_eq!(recipient_span.get(i), Some(ids[(start + i) as usize]));
+    }
+}
+
+#[test]
+fn test_get_deliveries_page_reads_each_distinct_page_once() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _escrow_id, _) = setup_full(&env);
+    let count = (super::INDEX_PAGE_SIZE as u64) * 2 + 3;
+    let ids = seed_deliveries(&env, &client, &shipper, &recipient, count);
+
+    // Same-page query: a 100-item response over a 64-item page must not
+    // re-read the page for every item.
+    let same_page_limit = (super::INDEX_PAGE_SIZE as u32).min(count as u32);
+    let same_page = client.get_deliveries_page(&shipper, &0, &0, &same_page_limit);
+    assert_eq!(same_page.len(), same_page_limit);
+    assert_eq!(
+        client.get_deliveries_page_read_count(),
+        1,
+        "a same-page query must read the index page exactly once"
+    );
+
+    // Cross-page query: only the distinct pages touched are read.
+    let cross_start = super::INDEX_PAGE_SIZE - 2;
+    let cross_limit = 5u32;
+    let cross_page = client.get_deliveries_page(&shipper, &0, &cross_start, &cross_limit);
+    assert_eq!(cross_page.len(), cross_limit);
+    for i in 0..cross_limit {
+        assert_eq!(cross_page.get(i), Some(ids[(cross_start + i) as usize]));
+    }
+    assert_eq!(
+        client.get_deliveries_page_read_count(),
+        2,
+        "a query spanning two pages must read each distinct page once"
+    );
+
+    // A query covering the whole index reads each page once, not once per item.
+    let full = client.get_deliveries_page(&shipper, &0, &0, &(count as u32));
+    assert_eq!(full.len(), count as u32);
+    let expected_pages = ((count as u32) + super::INDEX_PAGE_SIZE - 1) / super::INDEX_PAGE_SIZE;
+    assert_eq!(
+        client.get_deliveries_page_read_count(),
+        expected_pages,
+        "a full-index query must read each distinct page exactly once"
+    );
 }
 
 #[test]
@@ -2994,4 +3141,187 @@ fn test_assign_driver_succeeds_registered_active_driver() {
         client.get_delivery(&delivery_id).status,
         DeliveryStatus::Active
     );
+}
+
+// ── Issues #944, #945, #946: SDK event compatibility fixtures ───────────────
+//
+// These tests exercise the real emission path for `delivery_cancelled`
+// (#946, via `cancel_delivery`), `delivery_disputed` (#944, via
+// `raise_dispute`) and `dispute_resolved` (#945, via `resolve_dispute`) with
+// deterministic inputs, then print the emitted event's topics and data as
+// base64-encoded Stellar XDR so the bytes can be captured into
+// `sdk/typescript/fixtures/events/*.json`.
+//
+// Each test also asserts the decoded `Val` shape directly (mirroring the
+// existing `*_event_preserves_fields` style tests in
+// `contracts/shared_types/lib.rs`), so these remain real regression tests
+// even before the printed XDR has been captured into a fixture file.
+//
+// To (re)generate a fixture's checked-in XDR bytes:
+//   cargo test -p delivery_contract --lib <test_name> -- --nocapture
+// then copy the base64 strings printed between the FIXTURE_JSON_BEGIN and
+// FIXTURE_JSON_END markers into the matching fields of the fixture JSON file
+// named in the printed `"fixture_file"` field. See
+// `sdk/typescript/fixtures/events/README.md` for the full format.
+
+/// Returns the topics and data `Val`s of the most recently emitted event.
+/// Mirrors `escrow_contract/test.rs`'s identically-named helper.
+fn last_event(env: &Env) -> (soroban_sdk::Vec<Val>, Val) {
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = raw.body;
+    let mut topics = soroban_sdk::Vec::new(env);
+    for topic in body.topics.iter() {
+        topics.push_back(Val::try_from_val(env, topic).expect("failed to decode topic"));
+    }
+    let data = Val::try_from_val(env, &body.data).expect("failed to decode event data");
+    (topics, data)
+}
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #937 — `create_delivery` emits `delivery_created` as
+/// `shared_types::DeliveryCreatedEvent { delivery_id, sender }`.
+/// Deterministic inputs: the first delivery created in a fresh contract
+/// (delivery_id = 1) using the standard `setup_full` fixture.
+#[test]
+fn fixture_delivery_created_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    assert_eq!(delivery_id.value(), 1);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_created"));
+    let decoded: DeliveryCreatedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.sender, shipper);
+
+    print_event_fixture_xdr(&env, "delivery_created.json");
+}
+
+/// Issue #946 — `cancel_delivery` emits `delivery_cancelled` as the tuple
+/// `(delivery_id, sender, refund_amount)`. Note this is a THREE-element
+/// tuple today (Issue #538 added `refund_amount`); the note in
+/// `docs/architecture/event-system.md` describing it as a plain
+/// `(delivery_id, address)` pair is stale and is corrected alongside this
+/// fixture. Because `MockEscrowContract::get_escrow` always reports
+/// `amount: 0`, this deterministic fixture's `refund_amount` is `0` — still a
+/// real, reproducible value for a delivery that has an escrow attached.
+#[test]
+fn fixture_delivery_cancelled_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, _driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+
+    client.cancel_delivery(&shipper, &delivery_id);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Cancelled
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_cancelled"));
+    let decoded: (DeliveryId, Address, i128) = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.0, delivery_id);
+    assert_eq!(decoded.1, shipper);
+    assert_eq!(decoded.2, 0);
+
+    print_event_fixture_xdr(&env, "delivery_cancelled.json");
+}
+
+/// Issue #944 — `raise_dispute` emits `delivery_disputed` as
+/// `DeliveryDisputedEvent { delivery_id, reporter, timestamp }`.
+#[test]
+fn fixture_delivery_disputed_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let dispute_contract = dispute_of(&client);
+    client.raise_dispute(&dispute_contract, &delivery_id);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Disputed
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "delivery_disputed"));
+    let decoded: DeliveryDisputedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.reporter, dispute_contract);
+
+    print_event_fixture_xdr(&env, "delivery_disputed.json");
+}
+
+/// Issue #945 — `resolve_dispute` emits `dispute_resolved` as
+/// `shared_types::DisputeResolvedEvent { delivery_id, resolver }`. This is
+/// the SAME shared topic/struct `escrow_contract` also emits under
+/// `dispute_resolved` (see `docs/architecture/event-system.md`, whose
+/// emitter list for this topic is corrected alongside this fixture to
+/// include `delivery_contract`). `resolve_dispute` requires a delivery
+/// already in `Disputed` state, so this fixture chains `raise_dispute` then
+/// `resolve_dispute`, mirroring
+/// `test_resolve_dispute_transitions_delivery_to_resolved`.
+#[test]
+fn fixture_dispute_resolved_event_xdr() {
+    let env = Env::default();
+    let (client, shipper, driver, recipient, _, _) = setup_full(&env);
+    let metadata = get_test_metadata(&env, 1);
+    let delivery_id = client.create_delivery(&shipper, &recipient, &metadata);
+    client.assign_driver(&shipper, &delivery_id, &driver);
+
+    let dispute_contract = dispute_of(&client);
+    client.raise_dispute(&dispute_contract, &delivery_id);
+    client.resolve_dispute(&dispute_contract, &delivery_id);
+    assert_eq!(
+        client.get_delivery(&delivery_id).status,
+        DeliveryStatus::Resolved
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "dispute_resolved"));
+    let decoded: shared_types::DisputeResolvedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.delivery_id, delivery_id.value());
+    assert_eq!(decoded.resolver, dispute_contract);
+
+    print_event_fixture_xdr(&env, "dispute_resolved.json");
 }

@@ -2,7 +2,7 @@
 
 use shared_types::{
     escrow_key, events, is_admin, ttl, DeliveryRecord, DeliveryStatus, EscrowRecord, EscrowStatus,
-    FaniLabError, ProtocolConfig, StorageKey,
+    FaniLabError, PendingPeerContractChange, ProtocolConfig, StorageKey,
 };
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Env,
@@ -25,6 +25,7 @@ pub mod constants {
     pub const MAX_BATCH_SIZE: u32 = 100;
     pub const DEFAULT_ESCROW_EXPIRY_SECONDS: u64 = 30 * 24 * 60 * 60; // 30 days
     pub const MAX_PLATFORM_FEE_BPS: u32 = 1000;
+    pub const MAX_SLIPPAGE_TOLERANCE_BPS: u32 = 1000;
     pub const SETTLEMENT_CONTRACT_TIMELOCK_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
     /// Default time a recipient has, after confirming delivery (i.e. after
     /// `mark_holdback_escrow` moves an escrow into `Holdback`), to either
@@ -32,6 +33,10 @@ pub mod constants {
     /// claim it permissionlessly via `release_expired_holdback`.
     /// Admin-configurable via `set_holdback_window`, subject to
     /// `MIN_HOLDBACK_WINDOW_SECONDS` (Issue #192).
+    ///
+    /// Issue #828: the window is snapshotted as a per-escrow deadline when the
+    /// escrow enters `Holdback`; later changes to the setting apply only to
+    /// escrows that enter `Holdback` afterwards.
     pub const DEFAULT_HOLDBACK_WINDOW_SECONDS: u64 = 3 * 24 * 60 * 60; // 3 days
     /// Minimum permitted holdback window. Mirrors the
     /// `MIN_DISPUTE_TIME_LIMIT` precedent in `dispute_resolution_contract`:
@@ -39,6 +44,9 @@ pub mod constants {
     /// recipient's realistic opportunity to release or dispute the escrow
     /// before the driver can claim it unilaterally.
     pub const MIN_HOLDBACK_WINDOW_SECONDS: u64 = 24 * 60 * 60; // 1 day
+    /// Maximum permitted holdback window to prevent accidental or malicious
+    /// configuration from making release timelines impractically long.
+    pub const MAX_HOLDBACK_WINDOW_SECONDS: u64 = 365 * 24 * 60 * 60; // 1 year
 }
 
 fn require_admin(env: &Env, caller: &Address) {
@@ -48,6 +56,25 @@ fn require_admin(env: &Env, caller: &Address) {
         .get(&StorageKey::Admin)
         .unwrap_or_else(|| panic_with_error!(env, FaniLabError::NotInitialized));
     if *caller != stored_admin {
+        panic_with_error!(env, FaniLabError::Unauthorized);
+    }
+}
+
+fn require_dispute_resolution_caller(env: &Env, caller: &Address, amount: i128) {
+    if let Some(dispute_contract) = env
+        .storage()
+        .instance()
+        .get::<_, Address>(&DataKey::DisputeResolutionContract)
+    {
+        if *caller == dispute_contract {
+            caller.require_auth();
+            return;
+        }
+    }
+
+    caller.require_auth();
+    require_admin(env, caller);
+    if amount >= HIGH_VALUE_DISPUTE_THRESHOLD {
         panic_with_error!(env, FaniLabError::Unauthorized);
     }
 }
@@ -126,8 +153,14 @@ fn apply_freeze_funds(env: &Env, actor: &Address, delivery_id: u64) {
     match record.status {
         EscrowStatus::Locked | EscrowStatus::Holdback => {
             record.status = EscrowStatus::Paused;
+            record.disputed_by = Some(actor.clone());
             record.disputed_at = Some(env.ledger().timestamp());
             save_escrow(env, delivery_id, &record);
+            // Issue #828: leaving `Holdback` invalidates the snapshotted
+            // recovery deadline.
+            env.storage()
+                .persistent()
+                .remove(&DataKey::HoldbackDeadline(delivery_id));
             env.events().publish(
                 (Symbol::new(env, "funds_frozen"), delivery_id),
                 (actor.clone(), env.ledger().timestamp()),
@@ -141,7 +174,7 @@ fn apply_freeze_funds(env: &Env, actor: &Address, delivery_id: u64) {
         // dispute contract with an unresolvable DisputeCase. Panic so
         // the calling transaction reverts cleanly.
         _ => {
-            panic_with_error!(env, EscrowError::InvalidState);
+            panic_with_error!(env, FaniLabError::InvalidState);
         }
     }
 }
@@ -175,6 +208,25 @@ fn validate_volume_tiers(env: &Env, tiers: &soroban_sdk::Vec<VolumeTier>) {
     }
 }
 
+fn validate_token_contract(env: &Env, token: &Address) {
+    let result = env.try_invoke_contract::<u32, soroban_sdk::Error>(
+        token,
+        &Symbol::new(env, "decimals"),
+        soroban_sdk::vec![env],
+    );
+    if !matches!(result, Ok(Ok(_))) {
+        panic_with_error!(env, EscrowError::InvalidToken);
+    }
+}
+
+/// Resolve the effective platform fee for a sender given their completed
+/// settlement count.
+///
+/// `sender_volume` is the sender's `SenderVolume` counter — a `u32` count of
+/// completed settlements, **not** a token amount or a value total. Each tier's
+/// `volume_threshold` is compared against that count (`sender_volume >=
+/// tier.volume_threshold`), so a threshold of `10` is reached by the sender's
+/// 11th settlement (the first settlement evaluated with a count of 10).
 fn get_effective_fee_bps(env: &Env, base_fee_bps: u32, sender_volume: u32) -> u32 {
     let tiers: Option<soroban_sdk::Vec<VolumeTier>> =
         env.storage().persistent().get(&DataKey::VolumeTiers);
@@ -196,6 +248,9 @@ fn get_settlement_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::SettlementContract)
 }
 
+/// Current holdback window (seconds). Used only when an escrow *enters*
+/// `Holdback` (to snapshot its recovery deadline) and as the legacy fallback
+/// for records that predate the stored deadline (Issue #828).
 fn get_holdback_window(env: &Env) -> u64 {
     env.storage()
         .instance()
@@ -312,6 +367,27 @@ fn require_delivery_lifecycle_caller(env: &Env, caller: &Address, record: &Escro
     }
 }
 
+/// Transfer `amount` to the driver, honoring the payout destination and the
+/// driver's preferred payout asset.
+///
+/// **Payout destination (Issue #842):** when `payout_address` is `Some`, it is
+/// the `EscrowPayoutAddress` snapshot recorded at escrow creation
+/// (`create_escrow` / `create_escrows_batch`) and is used verbatim. A later
+/// `fleet_management_contract::admin_force_update_treasury` therefore only
+/// affects escrows created *after* the update — it never redirects an escrow
+/// whose destination was already snapshotted. Only when no snapshot exists
+/// (e.g. a fleet-less escrow, or a fleet escrow created before the snapshot
+/// was persisted) is `get_payout_address` queried live at settlement time.
+///
+/// **Asset preference (Issue #841):** the driver's preferred asset is *not*
+/// snapshotted at funding. `get_driver_preference` is queried here, at
+/// settlement time, so a preference change made after an escrow was funded
+/// still applies to that escrow. When no preference is set (or the preference
+/// equals the escrow token) the escrow token is paid out directly; clearing a
+/// preference restores that default-token path. The preference selects the
+/// *asset* only — the destination address is still the snapshotted payout
+/// address (or the live fleet treasury lookup above), so fleet treasury
+/// routing and asset selection are independent.
 #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
 fn payout_driver(
     env: &Env,
@@ -362,6 +438,15 @@ fn payout_driver(
                 let slippage_tolerance_bps: u32 = load_protocol_config(env).slippage_tolerance_bps;
                 let min_amount_out =
                     amount.saturating_mul(10000 - slippage_tolerance_bps as i128) / 10000;
+                let deadline = env
+                    .ledger()
+                    .timestamp()
+                    .saturating_add(shared_types::SETTLEMENT_SWAP_DEADLINE_WINDOW_SECONDS);
+                token::Client::new(env, token).transfer(
+                    &env.current_contract_address(),
+                    &settlement_addr,
+                    &amount,
+                );
                 let _: () = env.invoke_contract(
                     &settlement_addr,
                     &Symbol::new(env, "execute_settlement_swap"),
@@ -373,6 +458,7 @@ fn payout_driver(
                         payout_address.into_val(env),
                         amount.into_val(env),
                         min_amount_out.into_val(env),
+                        deadline.into_val(env),
                     ],
                 );
                 return;
@@ -438,7 +524,7 @@ fn settle_holdback_escrow(env: &Env, delivery_id: u64, mut record: EscrowRecord)
     let contract_balance =
         token::Client::new(env, &record.token).balance(&env.current_contract_address());
     if contract_balance < record.amount {
-        panic_with_error!(env, EscrowError::InsufficientFunds);
+        panic_with_error!(env, FaniLabError::InsufficientFunds);
     }
 
     let base_fee_bps: u32 = env
@@ -470,6 +556,11 @@ fn settle_holdback_escrow(env: &Env, delivery_id: u64, mut record: EscrowRecord)
     // below, per checks-effects-interactions.
     record.status = EscrowStatus::Released;
     save_escrow(env, delivery_id, &record);
+    // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+    // recovery deadline.
+    env.storage()
+        .persistent()
+        .remove(&DataKey::HoldbackDeadline(delivery_id));
 
     let total_locked_key = DataKey::TotalLocked(record.token.clone());
     let current_total: i128 = env
@@ -504,7 +595,7 @@ fn load_escrow(env: &Env, delivery_id: u64) -> EscrowRecord {
         .storage()
         .persistent()
         .get(&key)
-        .unwrap_or_else(|| panic_with_error!(env, EscrowError::DeliveryNotFound));
+        .unwrap_or_else(|| panic_with_error!(env, FaniLabError::DeliveryNotFound));
     env.storage().persistent().extend_ttl(
         &key,
         ttl::LEDGER_TTL_THRESHOLD,
@@ -532,19 +623,44 @@ enum DataKey {
     /// When absent the check is skipped so existing deployments and tests that
     /// do not wire up the delivery contract continue to work unchanged.
     DeliveryContract,
+    PendingDeliveryContract,
     /// Track total locked value per token
     TotalLocked(Address),
-    /// Track sender volume (number of completed deliveries)
+    /// Sender volume counter: a `u32` count of completed settlements for the
+    /// sender, incremented by one on each successful settlement (Issue #840).
+    /// It is **not** a token amount or a value total — the escrow `amount`
+    /// never contributes to it. Incremented by `release_escrow`,
+    /// `resolve_dispute` (driver-release branch), `resolve_dispute_split`,
+    /// `release_holdback_escrow`, and `release_expired_holdback`; refunds
+    /// (`refund_escrow`, `reclaim_expired_escrow`, the refund branch of
+    /// `resolve_dispute`) do not increment it.
     SenderVolume(Address),
-    /// Store tier configuration (volume threshold -> discount bps)
+    /// Store tier configuration (volume threshold -> discount bps). Each
+    /// `volume_threshold` is compared against the sender's `SenderVolume`
+    /// completed-settlement count, not against token amounts (Issue #840).
     VolumeTiers,
     /// Admin-configurable window (seconds) an escrow may sit in `Holdback`
     /// before `release_expired_holdback` may settle it to the driver
     /// permissionlessly. Falls back to `DEFAULT_HOLDBACK_WINDOW_SECONDS`
     /// when unset (Issue #192).
     HoldbackWindow,
+    /// Snapshot of the recovery deadline (ledger timestamp) for an escrow in
+    /// `Holdback`, captured when it entered `Holdback` (Issue #828).
+    ///
+    /// Timing configuration changes (`set_holdback_window`) apply only to
+    /// escrows that enter `Holdback` afterwards; records already waiting keep
+    /// the deadline stored here. Pre-existing `Holdback` records written before
+    /// this key existed have no entry: on first read the deadline is derived
+    /// from `holdback_started_at` + the current window and written back, so
+    /// storage stays compatible without a migration.
+    HoldbackDeadline(u64),
 }
 
+/// Bounded-page index layout: each owner/kind pair stores its delivery IDs in
+/// fixed-size pages of `INDEX_PAGE` entries under `EscrowIndex(owner, kind,
+/// page)`, with the total count kept in `EscrowIndexLen(owner, kind)`. Reads
+/// walk only the pages covering the requested offset/limit window instead of
+/// loading the whole index vector.
 const INDEX_PAGE: u32 = 64;
 #[rustfmt::skip]
 fn index_push(env: &Env, owner: &Address, kind: u32, id: u64) {
@@ -577,19 +693,19 @@ fn index_page(env: &Env, owner: Address, kind: u32, offset: u32, limit: u32) -> 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum EscrowError {
-    InvalidState = 1,
-    DeliveryNotFound = 2,
-    InsufficientFunds = 3,
-    DuplicateDelivery = 4,
     InvalidFee = 5,
     InvalidToken = 6,
     InvalidAmount = 7,
     NoPendingSettlementChange = 8,
-    TimelockNotElapsed = 9,
     InvalidDriver = 10,
     InvalidParties = 11,
     /// A batch operation (`create_escrows_batch`) exceeded `MAX_BATCH_SIZE`.
     BatchTooLarge = 12,
+    InvalidSlippageTolerance = 13,
+    /// `confirm_settlement_contract` was called but no proposal is pending.
+    NoPendingContractChange = 14,
+    /// `confirm_settlement_contract` was called before the timelock elapsed.
+    ContractChangeTimelockNotElapsed = 15,
 }
 
 #[contracttype]
@@ -660,6 +776,7 @@ impl EscrowContract {
         if platform_fee_bps > constants::MAX_PLATFORM_FEE_BPS {
             panic_with_error!(&env, EscrowError::InvalidFee);
         }
+        validate_token_contract(&env, &token);
         env.storage().instance().set(&StorageKey::Admin, &admin);
         save_protocol_config(
             &env,
@@ -746,8 +863,8 @@ impl EscrowContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
         admin.require_auth();
-        if new_slippage_bps > 10000 {
-            panic_with_error!(&env, EscrowError::InvalidFee);
+        if new_slippage_bps > constants::MAX_SLIPPAGE_TOLERANCE_BPS {
+            panic_with_error!(&env, EscrowError::InvalidSlippageTolerance);
         }
         let mut config = load_protocol_config(&env);
         let old_slippage_bps = config.slippage_tolerance_bps;
@@ -818,7 +935,7 @@ impl EscrowContract {
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::NoPendingSettlementChange));
 
         if env.ledger().timestamp() < pending.activates_at {
-            panic_with_error!(&env, EscrowError::TimelockNotElapsed);
+            panic_with_error!(&env, FaniLabError::TimelockNotElapsed);
         }
 
         let old_address = get_settlement_contract(&env);
@@ -853,6 +970,7 @@ impl EscrowContract {
     }
 
     // Issue #90: allow an admin to unset a previously configured settlement_contract.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 28 but remains functional
     pub fn clear_settlement_contract(env: Env, admin: Address) {
         admin.require_auth();
         require_admin(&env, &admin);
@@ -863,6 +981,10 @@ impl EscrowContract {
             .instance()
             .remove(&DataKey::PendingSettlementContract);
         extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "settlement_contract_cleared"),),
+            (admin, env.ledger().timestamp()),
+        );
     }
 
     pub fn set_fleet_management_contract(env: Env, admin: Address, fleet_contract: Address) {
@@ -894,6 +1016,7 @@ impl EscrowContract {
     /// disable the protocol's ability to freeze a suspicious escrow. The
     /// intended remedy for a bad dispute contract is to repoint it with
     /// `set_dispute_resolution_contract`, not to remove the integration.
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 28 but remains functional
     pub fn clear_fleet_management_contract(env: Env, admin: Address) {
         admin.require_auth();
         require_admin(&env, &admin);
@@ -901,6 +1024,10 @@ impl EscrowContract {
             .instance()
             .remove(&DataKey::FleetManagementContract);
         extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "fleet_management_contract_cleared"),),
+            (admin, env.ledger().timestamp()),
+        );
     }
 
     pub fn set_dispute_resolution_contract(env: Env, admin: Address, dispute_contract: Address) {
@@ -933,7 +1060,7 @@ impl EscrowContract {
             .get(&DataKey::IdentityReputationContract)
     }
 
-    /// Configure the delivery contract address used by `create_escrow` and
+    /// Propose the delivery contract address used by `create_escrow` and
     /// `create_escrows_batch` to cross-verify that a delivery record exists and
     /// that the supplied recipient/driver match before locking funds (Issue #295).
     ///
@@ -943,14 +1070,57 @@ impl EscrowContract {
     /// the optional integration pattern used by the fleet-management and
     /// settlement integrations.
     ///
-    /// Only an admin may call this, mirroring every other peer-contract setter.
+    /// Only an admin may propose this change. It takes effect after a
+    /// three-day review period and separate confirmation.
     pub fn set_delivery_contract(env: Env, admin: Address, delivery_contract: Address) {
         admin.require_auth();
         require_admin(&env, &admin);
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingDeliveryContract,
+            &PendingPeerContractChange {
+                address: delivery_contract.clone(),
+                proposed_by: admin,
+                activates_at,
+            },
+        );
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "delivery_contract_change_proposed"),),
+            (delivery_contract, activates_at),
+        );
+    }
+
+    #[allow(deprecated)]
+    pub fn confirm_delivery_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, EscrowError::ContractChangeTimelockNotElapsed);
+        }
         env.storage()
             .instance()
-            .set(&DataKey::DeliveryContract, &delivery_contract);
+            .set(&DataKey::DeliveryContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDeliveryContract);
         extend_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "delivery_contract_updated"),),
+            (pending.proposed_by, pending.address),
+        );
+    }
+
+    pub fn get_pending_delivery_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
     }
 
     /// Return the configured delivery contract address, if any.
@@ -959,6 +1129,7 @@ impl EscrowContract {
         get_delivery_contract(&env)
     }
 
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn propose_admin(env: Env, current_admin: Address, new_admin: Address) {
         current_admin.require_auth();
         let stored_admin: Address = env
@@ -973,6 +1144,32 @@ impl EscrowContract {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         extend_instance_ttl(&env);
+        env.events()
+            .publish((events::admin_proposed(&env),), (current_admin, new_admin));
+    }
+
+    #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
+    pub fn cancel_admin_proposal(env: Env, current_admin: Address) {
+        current_admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&StorageKey::Admin)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NotInitialized));
+        if stored_admin != current_admin {
+            panic_with_error!(&env, FaniLabError::Unauthorized);
+        }
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::InvalidState));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            (events::admin_proposal_cancelled(&env),),
+            (current_admin, pending_admin),
+        );
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -1049,17 +1246,22 @@ impl EscrowContract {
             panic_with_error!(&env, EscrowError::InvalidAmount);
         }
         if env.storage().persistent().has(&escrow_key(delivery_id)) {
-            panic_with_error!(&env, EscrowError::DuplicateDelivery);
+            panic_with_error!(&env, FaniLabError::DuplicateDelivery);
         }
         let config = load_protocol_config(&env);
         if token != config.token {
             panic_with_error!(&env, EscrowError::InvalidToken);
         }
+        validate_token_contract(&env, &token);
         // Issue #295: when a delivery contract is configured, cross-call it to
         // confirm the delivery exists and that the supplied recipient/driver
         // match the delivery record. Skipped when unconfigured so existing
         // deployments and tests continue to work unchanged.
         verify_delivery_if_configured(&env, delivery_id, &recipient, &driver);
+        // Snapshot the fleet payout destination at creation time (Issue #842).
+        // `payout_driver` honors this stored `EscrowPayoutAddress` verbatim, so
+        // a later `admin_force_update_treasury` changes only the destination of
+        // escrows created afterwards — it does not redirect this escrow.
         let payout_address: Option<Address> = if let (Some(fleet_addr), Some(fid)) =
             (get_fleet_management_contract(&env), fleet_id)
         {
@@ -1108,51 +1310,6 @@ impl EscrowContract {
         index_push(&env, &sender, 0, delivery_id);
         index_push(&env, &recipient, 1, delivery_id);
         index_push(&env, &driver, 2, delivery_id);
-        /* Legacy indexes retained for pre-mainnet compatibility.
-        let sender_key = DataKey::EscrowsBySender(sender.clone());
-        let mut sender_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&sender_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        sender_escrows.push_back(delivery_id);
-        env.storage().persistent().set(&sender_key, &sender_escrows);
-        env.storage().persistent().extend_ttl(
-            &sender_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        let recipient_key = DataKey::EscrowsByRecipient(recipient.clone());
-        let mut recipient_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&recipient_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        recipient_escrows.push_back(delivery_id);
-        env.storage()
-            .persistent()
-            .set(&recipient_key, &recipient_escrows);
-        env.storage().persistent().extend_ttl(
-            &recipient_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        let driver_key = DataKey::EscrowsByDriver(driver.clone());
-        let mut driver_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&driver_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-        driver_escrows.push_back(delivery_id);
-        env.storage().persistent().set(&driver_key, &driver_escrows);
-        env.storage().persistent().extend_ttl(
-            &driver_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-        */
 
         let token_for_tracking = record_token_clone.clone();
         let total_locked_key = DataKey::TotalLocked(token_for_tracking.clone());
@@ -1204,25 +1361,6 @@ impl EscrowContract {
             panic_with_error!(&env, EscrowError::InvalidToken);
         }
 
-        /* Legacy index batching (replaced by bounded pages).
-        let sender_key = DataKey::EscrowsBySender(sender.clone());
-        let mut sender_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&sender_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-
-        let recipient_key = DataKey::EscrowsByRecipient(recipient.clone());
-        let mut recipient_escrows: soroban_sdk::Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&recipient_key)
-            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-
-        let mut driver_indexes: soroban_sdk::Map<DataKey, soroban_sdk::Vec<u64>> =
-            soroban_sdk::Map::new(&env);
-        */
-
         let mut count = 0u32;
         let mut batch_total: i128 = 0;
         for i in 0..escrow_list.len() {
@@ -1234,7 +1372,7 @@ impl EscrowContract {
                     panic_with_error!(&env, EscrowError::InvalidAmount);
                 }
                 if env.storage().persistent().has(&escrow_key(delivery_id)) {
-                    panic_with_error!(&env, EscrowError::DuplicateDelivery);
+                    panic_with_error!(&env, FaniLabError::DuplicateDelivery);
                 }
                 // Issue #295: same optional delivery-verification check as
                 // create_escrow — skipped when no delivery contract is configured.
@@ -1304,29 +1442,9 @@ impl EscrowContract {
                         ttl::LEDGER_TTL_EXTEND_TO,
                     );
                 }
-                /*
-                sender_escrows.push_back(delivery_id);
-                recipient_escrows.push_back(delivery_id);
-                */
                 index_push(&env, &sender, 0, delivery_id);
                 index_push(&env, &recipient, 1, delivery_id);
                 index_push(&env, &driver, 2, delivery_id);
-
-                /* Legacy driver index.
-                let driver_key = DataKey::EscrowsByDriver(driver.clone());
-                if !driver_indexes.contains_key(driver_key.clone()) {
-                    let existing: soroban_sdk::Vec<u64> = env
-                        .storage()
-                        .persistent()
-                        .get(&driver_key)
-                        .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
-                    driver_indexes.set(driver_key.clone(), existing);
-                }
-                if let Some(mut driver_escrows_vec) = driver_indexes.get(driver_key.clone()) {
-                    driver_escrows_vec.push_back(delivery_id);
-                    driver_indexes.set(driver_key, driver_escrows_vec);
-                }
-                */
 
                 env.events().publish(
                     (events::escrow_funded(&env),),
@@ -1340,35 +1458,6 @@ impl EscrowContract {
                 count += 1;
             }
         }
-
-        /* Legacy index flush.
-        env.storage().persistent().set(&sender_key, &sender_escrows);
-        env.storage().persistent().extend_ttl(
-            &sender_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        env.storage()
-            .persistent()
-            .set(&recipient_key, &recipient_escrows);
-        env.storage().persistent().extend_ttl(
-            &recipient_key,
-            ttl::LEDGER_TTL_THRESHOLD,
-            ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        for (driver_key, driver_escrows_vec) in driver_indexes.iter() {
-            env.storage()
-                .persistent()
-                .set(&driver_key, &driver_escrows_vec);
-            env.storage().persistent().extend_ttl(
-                &driver_key,
-                ttl::LEDGER_TTL_THRESHOLD,
-                ttl::LEDGER_TTL_EXTEND_TO,
-            );
-        }
-        */
 
         // Maintain the TotalLocked fund-accounting invariant (Issue #188):
         // batch-created escrows must count toward TotalLocked exactly like
@@ -1404,12 +1493,23 @@ impl EscrowContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
         if record.status != EscrowStatus::Locked {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let timestamp = env.ledger().timestamp();
         record.status = EscrowStatus::Holdback;
         record.holdback_started_at = Some(timestamp);
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: snapshot the recovery deadline at the moment the escrow
+        // enters `Holdback` so later `set_holdback_window` changes (shorter or
+        // longer) only affect escrows that enter `Holdback` afterwards.
+        let deadline = timestamp.saturating_add(get_holdback_window(&env));
+        let deadline_key = DataKey::HoldbackDeadline(delivery_id);
+        env.storage().persistent().set(&deadline_key, &deadline);
+        env.storage().persistent().extend_ttl(
+            &deadline_key,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (Symbol::new(&env, "escrow_holdback_marked"), delivery_id),
             (caller, timestamp),
@@ -1428,13 +1528,13 @@ impl EscrowContract {
         // and denying the driver their reputation.
         require_delivery_lifecycle_caller(&env, &caller, &record);
         if record.status != EscrowStatus::Locked {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         // Balance verification guard: confirm contract holds sufficient funds before transfer
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
         if contract_balance < record.amount {
-            panic_with_error!(&env, EscrowError::InsufficientFunds);
+            panic_with_error!(&env, FaniLabError::InsufficientFunds);
         }
 
         let base_fee_bps: u32 = env
@@ -1465,6 +1565,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Released;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1573,13 +1678,18 @@ impl EscrowContract {
             && record.status != EscrowStatus::Paused
             && record.status != EscrowStatus::Holdback
         {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
+        // Issue #828: a refunded escrow leaves `Holdback`, so its snapshotted
+        // recovery deadline is no longer meaningful.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         // Balance verification guard: confirm contract holds sufficient funds before transfer
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
         if contract_balance < record.amount {
-            panic_with_error!(&env, EscrowError::InsufficientFunds);
+            panic_with_error!(&env, FaniLabError::InsufficientFunds);
         }
 
         // Issue #468: no reputation adjustment is performed here. Refunding a
@@ -1609,6 +1719,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Refunded;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1671,13 +1786,18 @@ impl EscrowContract {
         // establishes the precedent that the transition is sound.  Terminal
         // states (Released, Refunded, Split) are still rejected.
         if record.status != EscrowStatus::Locked && record.status != EscrowStatus::Holdback {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let timestamp = env.ledger().timestamp();
         record.status = EscrowStatus::Paused;
         record.disputed_by = Some(caller.clone());
         record.disputed_at = Some(timestamp);
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow is no longer in `Holdback`; drop its
+        // snapshotted recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         env.events().publish(
             (events::delivery_disputed(&env),),
             shared_types::DeliveryDisputedEvent {
@@ -1690,12 +1810,11 @@ impl EscrowContract {
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn resolve_dispute(env: Env, caller: Address, delivery_id: u64, release_to_driver: bool) {
-        caller.require_auth();
         require_not_paused(&env);
-        require_admin(&env, &caller);
         let mut record = load_escrow(&env, delivery_id);
+        require_dispute_resolution_caller(&env, &caller, record.amount);
         if record.status != EscrowStatus::Paused {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
 
         // Balance verification guard: confirm contract holds sufficient funds
@@ -1709,7 +1828,7 @@ impl EscrowContract {
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
         if contract_balance < record.amount {
-            panic_with_error!(&env, EscrowError::InsufficientFunds);
+            panic_with_error!(&env, FaniLabError::InsufficientFunds);
         }
 
         // Checks + effects (state) are resolved per-branch first; the actual
@@ -1754,6 +1873,11 @@ impl EscrowContract {
         };
 
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1799,35 +1923,22 @@ impl EscrowContract {
         delivery_id: u64,
         sender_share_bps: u32,
     ) {
-        caller.require_auth();
         require_not_paused(&env);
-        // Allow calls from either the admin or the dispute resolution contract.
-        // This enables both admin-initiated resolutions and automatic force-resolve
-        // timeouts (where the dispute_resolution_contract calls on its own behalf).
-        let is_caller_admin = is_admin(&env, &caller);
-        let is_caller_dispute_contract = if let Some(dispute_contract) =
-            env.storage()
-                .instance()
-                .get::<_, Address>(&DataKey::DisputeResolutionContract)
-        {
-            caller == dispute_contract
-        } else {
-            false
-        };
-        if !is_caller_admin && !is_caller_dispute_contract {
-            panic_with_error!(&env, FaniLabError::Unauthorized);
-        }
+        let mut record = load_escrow(&env, delivery_id);
+        // When dispute resolution is configured, only that contract may invoke
+        // this entry point for high-value escrows. It enforces mediator
+        // approvals; allowing direct admin calls would bypass the threshold.
+        require_dispute_resolution_caller(&env, &caller, record.amount);
         if sender_share_bps > 10000 {
             panic_with_error!(&env, EscrowError::InvalidFee);
         }
-        let mut record = load_escrow(&env, delivery_id);
         if record.status != EscrowStatus::Paused {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
         if contract_balance < record.amount {
-            panic_with_error!(&env, EscrowError::InsufficientFunds);
+            panic_with_error!(&env, FaniLabError::InsufficientFunds);
         }
 
         let sender_amount = record.amount.saturating_mul(sender_share_bps as i128) / 10000;
@@ -1860,6 +1971,11 @@ impl EscrowContract {
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Split;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
 
         let total_locked_key = DataKey::TotalLocked(record.token.clone());
         let current_total: i128 = env
@@ -1926,7 +2042,7 @@ impl EscrowContract {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
         if record.status != EscrowStatus::Holdback {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let driver = record.driver.clone();
         let (driver_amount, platform_fee) = settle_holdback_escrow(&env, delivery_id, record);
@@ -1950,22 +2066,43 @@ impl EscrowContract {
     /// `freeze_funds` — is unaffected: this only ever accepts `Holdback`, so
     /// once an escrow is frozen it falls back to admin arbitration exactly
     /// as before.
+    ///
+    /// Issue #828: the deadline is the one snapshotted when the escrow entered
+    /// `Holdback` (`DataKey::HoldbackDeadline`), not a recomputation from the
+    /// live `HoldbackWindow` setting. Changing the window afterwards therefore
+    /// applies only to escrows that enter `Holdback` later. For records that
+    /// entered `Holdback` before the snapshot key existed, the deadline is
+    /// derived once from `holdback_started_at` + the current window and
+    /// persisted, preserving storage compatibility without a migration.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn release_expired_holdback(env: Env, delivery_id: u64) {
         require_not_paused(&env);
         let record = load_escrow(&env, delivery_id);
         if record.status != EscrowStatus::Holdback {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
-        // `mark_holdback_escrow` is the only path into `Holdback` and always
-        // sets this, but fall back to a typed rejection rather than a panic
-        // on unwrap if that invariant is ever violated.
-        let holdback_started_at = record
-            .holdback_started_at
-            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidState));
-        let deadline = holdback_started_at.saturating_add(get_holdback_window(&env));
+        let deadline_key = DataKey::HoldbackDeadline(delivery_id);
+        let deadline: u64 = match env.storage().persistent().get(&deadline_key) {
+            Some(deadline) => deadline,
+            None => {
+                // Legacy record: no deadline was snapshotted on entry. Derive
+                // it from the entry timestamp and the current window, then
+                // persist it so subsequent reads are stable.
+                let holdback_started_at = record
+                    .holdback_started_at
+                    .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::InvalidState));
+                let derived = holdback_started_at.saturating_add(get_holdback_window(&env));
+                env.storage().persistent().set(&deadline_key, &derived);
+                env.storage().persistent().extend_ttl(
+                    &deadline_key,
+                    ttl::LEDGER_TTL_THRESHOLD,
+                    ttl::LEDGER_TTL_EXTEND_TO,
+                );
+                derived
+            }
+        };
         if env.ledger().timestamp() < deadline {
-            panic_with_error!(&env, EscrowError::TimelockNotElapsed);
+            panic_with_error!(&env, FaniLabError::TimelockNotElapsed);
         }
         let driver = record.driver.clone();
         let (driver_amount, platform_fee) = settle_holdback_escrow(&env, delivery_id, record);
@@ -1976,11 +2113,17 @@ impl EscrowContract {
         );
     }
 
+    /// Update the holdback window used for escrows that enter `Holdback` from
+    /// now on. Escrows already waiting in `Holdback` keep the deadline
+    /// snapshotted at entry (Issue #828), so shortening or extending this
+    /// setting never retroactively changes their recovery time.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn set_holdback_window(env: Env, admin: Address, new_window_seconds: u64) {
         admin.require_auth();
         require_admin(&env, &admin);
-        if new_window_seconds < constants::MIN_HOLDBACK_WINDOW_SECONDS {
+        if new_window_seconds < constants::MIN_HOLDBACK_WINDOW_SECONDS
+            || new_window_seconds > constants::MAX_HOLDBACK_WINDOW_SECONDS
+        {
             panic_with_error!(&env, EscrowError::InvalidState);
         }
         env.storage()
@@ -1999,6 +2142,15 @@ impl EscrowContract {
         get_holdback_window(&env)
     }
 
+    /// Recovery deadline (ledger timestamp) snapshotted for an escrow in
+    /// `Holdback`, or `None` if the escrow is not in `Holdback` / has no
+    /// stored deadline yet (Issue #828).
+    pub fn get_holdback_deadline(env: Env, delivery_id: u64) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::HoldbackDeadline(delivery_id))
+    }
+
     /// Returns `true` if an escrow record exists for the given `delivery_id`.
     ///
     /// Used by `delivery_contract::get_combined_state` to determine whether the
@@ -2013,7 +2165,7 @@ impl EscrowContract {
         env.storage()
             .persistent()
             .get(&key)
-            .unwrap_or_else(|| panic_with_error!(env, EscrowError::DeliveryNotFound))
+            .unwrap_or_else(|| panic_with_error!(env, FaniLabError::DeliveryNotFound))
     }
 
     /// Dispute-contract entry point for freezing an escrow's funds.
@@ -2054,6 +2206,18 @@ impl EscrowContract {
         require_admin(&env, &admin);
         // Intentionally NOT gated on require_not_paused — see above.
         apply_freeze_funds(&env, &admin, delivery_id);
+        if let Some(delivery_contract) = get_delivery_contract(&env) {
+            let _: () = env.invoke_contract(
+                &delivery_contract,
+                &Symbol::new(&env, "sync_dispute_from_escrow"),
+                soroban_sdk::vec![
+                    &env,
+                    env.current_contract_address().into_val(&env),
+                    admin.into_val(&env),
+                    shared_types::DeliveryId::from(delivery_id).into_val(&env),
+                ],
+            );
+        }
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -2061,15 +2225,15 @@ impl EscrowContract {
         require_not_paused(&env);
         let mut record = load_escrow(&env, delivery_id);
         if record.status != EscrowStatus::Locked {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         if let Some(expires_at) = record.expires_at {
             let current_timestamp = env.ledger().timestamp();
             if current_timestamp <= expires_at {
-                panic_with_error!(&env, EscrowError::InvalidState);
+                panic_with_error!(&env, FaniLabError::InvalidState);
             }
         } else {
-            panic_with_error!(&env, EscrowError::InvalidState);
+            panic_with_error!(&env, FaniLabError::InvalidState);
         }
         let contract_balance =
             token::Client::new(&env, &record.token).balance(&env.current_contract_address());
@@ -2082,12 +2246,17 @@ impl EscrowContract {
             .unwrap_or(0);
 
         if contract_balance < record.amount || current_total > contract_balance {
-            panic_with_error!(&env, EscrowError::InsufficientFunds);
+            panic_with_error!(&env, FaniLabError::InsufficientFunds);
         }
         // Effects (state) are committed before the interaction (transfer)
         // below, per checks-effects-interactions.
         record.status = EscrowStatus::Refunded;
         save_escrow(&env, delivery_id, &record);
+        // Issue #828: the escrow has left `Holdback`; drop its snapshotted
+        // recovery deadline.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::HoldbackDeadline(delivery_id));
         env.storage().persistent().set(
             &total_locked_key,
             &current_total.saturating_sub(record.amount),
@@ -2160,6 +2329,11 @@ impl EscrowContract {
     ) -> i128 {
         admin.require_auth();
         require_admin(&env, &admin);
+        extend_instance_ttl(&env);
+
+        if recipient == env.current_contract_address() {
+            panic_with_error!(&env, FaniLabError::InvalidState);
+        }
 
         let contract_balance =
             token::Client::new(&env, &token).balance(&env.current_contract_address());
@@ -2193,6 +2367,11 @@ impl EscrowContract {
         env.storage()
             .persistent()
             .set(&DataKey::VolumeTiers, &tiers);
+        env.storage().persistent().extend_ttl(
+            &DataKey::VolumeTiers,
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (Symbol::new(&env, "volume_tiers_updated"),),
             (admin, tiers.len()),
@@ -2206,6 +2385,30 @@ impl EscrowContract {
             .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
     }
 
+    /// Return the sender's volume counter: the number of completed settlements
+    /// for `sender` (Issue #840).
+    ///
+    /// The value is a `u32` **count of settlements**, not a token amount or a
+    /// value total. It starts at `0` and is incremented by one on each
+    /// successful settlement — `release_escrow`, the driver-release branch of
+    /// `resolve_dispute`, `resolve_dispute_split`, `release_holdback_escrow`,
+    /// and `release_expired_holdback`. Refund paths (`refund_escrow`,
+    /// `reclaim_expired_escrow`, and the refund branch of `resolve_dispute`)
+    /// leave it unchanged.
+    ///
+    /// Volume tiers (`set_volume_tiers`) compare their `volume_threshold`
+    /// against this count. Because the counter is read *before* it is
+    /// incremented for the settlement in progress, a threshold of `N` starts
+    /// affecting fees on the settlement that begins with a count of `N` — i.e.
+    /// the sender's `(N + 1)`th completed settlement. For example, with a tier
+    /// `{ volume_threshold: 2, discount_bps: 100 }` and a 500 bps base fee, a
+    /// sender with count `0` pays 500 bps on their first settlement (count
+    /// becomes `1`), pays 500 bps on their second (count becomes `2`), and pays
+    /// 400 bps on their third and later settlements.
+    ///
+    /// The escrow `amount` is independent of this counter: a single large
+    /// escrow advances the count by exactly one, and the fee is computed from
+    /// the escrow amount using the tier selected by the count.
     pub fn get_sender_volume(env: Env, sender: Address) -> u32 {
         let key = DataKey::SenderVolume(sender);
         env.storage().persistent().get(&key).unwrap_or(0)

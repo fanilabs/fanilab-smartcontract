@@ -14,6 +14,39 @@ import { ContractInvoker, address, u32, u64, vec } from './invoker';
  */
 const DEFAULT_ROSTER_PAGE_SIZE = 100;
 
+/**
+ * Explicitly decode the native `get_driver_fleet_status` result into a
+ * `DriverFleetStatus`. Soroban returns enum variants as single-element tuples
+ * (e.g. `['Pending']`, `['Active']`, `['Removed']`), so we normalize both the
+ * tuple form and bare string form, and map unknown variants to `null`.
+ */
+function decodeDriverFleetStatus(value: unknown): DriverFleetStatus | null {
+  if (value == null) {
+    return null;
+  }
+
+  let raw: unknown = value;
+  if (Array.isArray(raw)) {
+    raw = raw.length > 0 ? raw[0] : null;
+  }
+
+  if (raw == null) {
+    return null;
+  }
+
+  const name = String(raw);
+  switch (name) {
+    case 'Pending':
+      return DriverFleetStatus.Pending;
+    case 'Active':
+      return DriverFleetStatus.Active;
+    case 'Removed':
+      return DriverFleetStatus.Removed;
+    default:
+      return null;
+  }
+}
+
 export class FleetManagementClient {
   private readonly invoker: ContractInvoker;
 
@@ -29,6 +62,10 @@ export class FleetManagementClient {
     await this.invoker.call('set_identity_contract', [address(params.admin), address(params.identityContract)], options);
   }
 
+  async confirmIdentityContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_identity_contract', [], options);
+  }
+
   /**
    * Return the configured identity_reputation_contract address, if any.
    * Returns `null` when no identity contract has been wired to this fleet contract yet.
@@ -41,6 +78,10 @@ export class FleetManagementClient {
 
   async setEscrowContract(params: FleetManagementTypes.SetEscrowContractParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('set_escrow_contract', [address(params.admin), address(params.escrowContract)], options);
+  }
+
+  async confirmEscrowContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_escrow_contract', [], options);
   }
 
   /**
@@ -61,12 +102,40 @@ export class FleetManagementClient {
     return decodeFleet(await this.invoker.call('get_fleet', [u64(fleetId)], options));
   }
 
+  /**
+   * Non-panicking existence check for a fleet (Issue #837).
+   *
+   * Calls the on-chain `has_fleet` read getter, which requires no
+   * authorization and performs no state mutation. Returns `false` for unknown
+   * fleet IDs and `true` for both active and inactive existing fleets.
+   *
+   * Use this to distinguish an existing fleet with an empty roster from a
+   * nonexistent fleet: `getFleetRoster` returns an empty list for both, while
+   * `hasFleet` returns `true` only for the former.
+   */
+  async hasFleet(fleetId: bigint, options?: ContractInvokeOptions): Promise<boolean> {
+    const result = await this.invoker.call('has_fleet', [u64(fleetId)], options);
+    return Boolean(result);
+  }
+
   async deactivateFleet(params: FleetManagementTypes.DeactivateFleetParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('deactivate_fleet', [address(params.caller), u64(params.fleetId)], options);
   }
 
+  async reactivateFleet(params: FleetManagementTypes.ReactivateFleetParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('reactivate_fleet', [address(params.caller), u64(params.fleetId)], options);
+  }
+
   async adminReassignFleetOwner(params: FleetManagementTypes.AdminReassignFleetOwnerParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('admin_reassign_fleet_owner', [address(params.admin), u64(params.fleetId), address(params.newOwner)], options);
+  }
+
+  async acceptFleetOwnerReassignment(fleetId: bigint, newOwner: string, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('accept_fleet_owner_reassignment', [address(newOwner), u64(fleetId)], options);
+  }
+
+  async cancelPendingOwnerReassignment(params: FleetManagementTypes.CancelPendingOwnerReassignmentParams, options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('cancel_pending_owner_reassignment', [address(params.caller), u64(params.fleetId)], options);
   }
 
   async adminForceUpdateTreasury(params: FleetManagementTypes.AdminForceUpdateTreasuryParams, options?: ContractInvokeOptions): Promise<void> {
@@ -98,6 +167,16 @@ export class FleetManagementClient {
     await this.invoker.call('accept_fleet_invite', [u64(params.fleetId), address(params.driver)], options);
   }
 
+  /**
+   * Return the ledger timestamp at which a pending driver invitation expires,
+   * or `null` when the driver has no pending invitation for the fleet.
+   * Exposes the on-chain `get_driver_invite_expiry` read getter.
+   */
+  async getDriverInviteExpiry(fleetId: bigint, driver: string, options?: ContractInvokeOptions): Promise<bigint | null> {
+    const result = await this.invoker.call('get_driver_invite_expiry', [u64(fleetId), address(driver)], options);
+    return result == null ? null : BigInt(String(result));
+  }
+
   async removeDriverFromFleet(params: FleetManagementTypes.RemoveDriverFromFleetParams, options?: ContractInvokeOptions): Promise<void> {
     await this.invoker.call('remove_driver_from_fleet', [u64(params.fleetId), address(params.caller), address(params.driver), vec((params.coSigners ?? []).map(address))], options);
   }
@@ -108,10 +187,24 @@ export class FleetManagementClient {
 
   async getDriverFleetStatus(fleetId: bigint, driver: string, options?: ContractInvokeOptions): Promise<DriverFleetStatus | null> {
     const result = await this.invoker.call('get_driver_fleet_status', [u64(fleetId), address(driver)], options);
-    return result == null ? null : (result as DriverFleetStatus);
+    return decodeDriverFleetStatus(result);
   }
 
-  async getFleetRoster(params: FleetManagementTypes.GetFleetRosterParams, options?: ContractInvokeOptions): Promise<string[]> {
+  /**
+   * Read a page of a fleet's roster along with the roster generation that
+   * page was produced from (Issue #836).
+   *
+   * Removing a driver swaps the last roster member into the vacated slot, so
+   * paging while membership changes can miss or repeat drivers. Callers
+   * enumerating multiple pages MUST compare `generation` across pages and,
+   * when it changes, discard the pages read so far and restart enumeration
+   * from `offset = 0`.
+   *
+   * Note that an empty `drivers` list is returned both for an existing fleet
+   * with no drivers and for an unknown fleet; use `hasFleet` to tell them
+   * apart.
+   */
+  async getFleetRoster(params: FleetManagementTypes.GetFleetRosterParams, options?: ContractInvokeOptions): Promise<FleetManagementTypes.FleetRosterPage> {
     const offset = params.offset ?? 0;
     const limit = params.limit ?? DEFAULT_ROSTER_PAGE_SIZE;
     const result = await this.invoker.call(
@@ -119,7 +212,19 @@ export class FleetManagementClient {
       [u64(params.fleetId), u32(offset), u32(limit)],
       options
     );
-    return (result as unknown[]).map((value) => String(value));
+    return decodeRosterPage(result);
+  }
+
+  /**
+   * Return the current roster generation for a fleet (Issue #836).
+   *
+   * The generation is incremented on every membership change. Compare it
+   * across page reads and restart enumeration from `offset = 0` whenever it
+   * changes.
+   */
+  async getRosterGeneration(fleetId: bigint, options?: ContractInvokeOptions): Promise<bigint> {
+    const result = await this.invoker.call('get_roster_generation', [u64(fleetId)], options);
+    return BigInt(String(result));
   }
 
   async configureSigners(params: FleetManagementTypes.ConfigureSignersParams, options?: ContractInvokeOptions): Promise<void> {
@@ -151,6 +256,26 @@ function decodePendingTreasury(value: unknown): PendingTreasuryChange {
   const change = value as Record<string, unknown>;
   return {
     treasury: String(change.treasury),
-    activatesAt: Number(change.activates_at),
+    activatesAt: BigInt(String(change.activates_at)),
   };
+}
+
+/**
+ * Decode the `get_fleet_roster` result into a typed `FleetRosterPage`.
+ *
+ * Accepts both the tuple form `[drivers, generation]` returned by Soroban and
+ * the object form `{ drivers, generation }`, normalizing the generation to a
+ * `bigint` (defaulting to `0n` when absent).
+ */
+function decodeRosterPage(value: unknown): FleetManagementTypes.FleetRosterPage {
+  if (Array.isArray(value)) {
+    const drivers = ((value[0] as unknown[]) ?? []).map((entry) => String(entry));
+    const generation = value.length > 1 && value[1] != null ? BigInt(String(value[1])) : 0n;
+    return { drivers, generation };
+  }
+
+  const page = (value ?? {}) as Record<string, unknown>;
+  const drivers = ((page.drivers as unknown[]) ?? []).map((entry) => String(entry));
+  const generation = page.generation != null ? BigInt(String(page.generation)) : 0n;
+  return { drivers, generation };
 }

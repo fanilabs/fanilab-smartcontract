@@ -58,7 +58,7 @@ All topic helpers live in `shared_types::events`. Each helper wraps `Symbol::new
 | `escrow_funded` | `"escrow_funded"` | `escrow_contract` |
 | `escrow_released` | `"escrow_released"` | `escrow_contract` |
 | `escrow_refunded` | `"escrow_refunded"` | `escrow_contract` |
-| `dispute_resolved` | `"dispute_resolved"` | `escrow_contract` |
+| `dispute_resolved` | `"dispute_resolved"` | `escrow_contract`, `delivery_contract` |
 | `fleet_registered` | `"fleet_registered"` | `fleet_management_contract` |
 | `fleet_treasury_updated` | `"fleet_treasury_updated"` | `fleet_management_contract` |
 | `driver_invited` | `"driver_invited"` | `fleet_management_contract` |
@@ -83,6 +83,8 @@ All topic helpers live in `shared_types::events`. Each helper wraps `Symbol::new
 | `settlement_contract_proposed` | `"settlement_contract_proposed"` | `escrow_contract` |
 | `settlement_contract_updated` | `"settlement_contract_updated"` | `escrow_contract` |
 | `admin_transferred` | `"admin_transferred"` | `escrow_contract` |
+| `admin_proposed` | `"admin_proposed"` | `escrow_contract` |
+| `admin_proposal_cancelled` | `"admin_proposal_cancelled"` | `escrow_contract` |
 | `protocol_pause_status_changed` | `"protocol_pause_status_changed"` | `escrow_contract` |
 | `delivery_contract_initialized` | `"delivery_contract_initialized"` | `delivery_contract` |
 
@@ -107,7 +109,7 @@ The live contracts currently still emit a set of inline topics in addition to th
 | `dispute_split_penalty_updated` | `dispute_resolution_contract::set_dispute_split_penalty` | `(caller, old_penalty, penalty)` |
 | `dispute_time_limit_updated` | `dispute_resolution_contract::update_dispute_time_limit` | `(caller, old_limit, new_limit)` |
 | `fleet_deactivated` | `fleet_management_contract::deactivate_fleet` | `FleetDeactivatedEvent { fleet_id, caller }` |
-| `fleet_owner_reassigned` | `fleet_management_contract::admin_reassign_fleet_owner` | `FleetOwnerReassignedEvent { fleet_id, admin, old_owner, new_owner }` |
+| `fleet_owner_reassigned` | `fleet_management_contract::accept_fleet_owner_reassignment` | `FleetOwnerReassignedEvent { fleet_id, admin, old_owner, new_owner }` |
 | `fleet_treasury_force_updated` | `fleet_management_contract::force_update_fleet_treasury` | `FleetTreasuryForceUpdatedEvent { fleet_id, admin, old_treasury, new_treasury }` |
 
 ---
@@ -156,7 +158,7 @@ pub struct DeliveryDisputedEvent {
 }
 ```
 
-> **Note:** `delivery_cancelled` and `delivery_in_transit` use plain tuple payloads `(delivery_id, address)` and `(delivery_id, driver, timestamp)` respectively, as no separate struct is required for these lightweight events.
+> **Note:** `delivery_cancelled` and `delivery_in_transit` use plain tuple payloads, as no separate struct is required for these lightweight events. `delivery_cancelled`'s payload is `(delivery_id, sender, refund_amount)` — a three-element tuple since Issue #538 added `refund_amount` (0 when the delivery had no escrow attached) — not the two-element `(delivery_id, address)` shape this note previously described. `delivery_in_transit`'s payload is `(delivery_id, driver, timestamp)`.
 
 ---
 
@@ -211,7 +213,7 @@ pub struct EscrowRefundedEvent {
 Topic tuple: `(events::escrow_refunded(&env),)` — single-element, no delivery_id in topics.
 
 #### `DisputeResolvedEvent`
-Emitted by `escrow_contract` when an admin resolves a dispute (full payout or full refund).
+Emitted by `escrow_contract` when an admin resolves a dispute (full payout or full refund), and by `delivery_contract`'s `resolve_dispute` when the configured `dispute_resolution_contract` transitions a delivery from `Disputed` to `Resolved`.
 ```rust
 pub struct DisputeResolvedEvent {
     pub delivery_id: u64,

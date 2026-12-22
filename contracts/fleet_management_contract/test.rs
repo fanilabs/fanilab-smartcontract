@@ -38,6 +38,12 @@ fn no_co_signers(env: &Env) -> soroban_sdk::Vec<Address> {
     soroban_sdk::Vec::new(env)
 }
 
+fn advance_peer_contract_change_timelock(env: &Env) {
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+}
+
 fn setup_test() -> (Env, FleetManagementContractClient<'static>, Address) {
     let env = Env::default();
     env.mock_all_auths();
@@ -80,7 +86,7 @@ fn test_init_sets_admin_and_counter() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #1)")]
+#[should_panic(expected = "Error(Contract, #2)")]
 fn test_init_twice_panics() {
     let (_env, client, admin) = setup_test();
     client.init(&admin);
@@ -101,6 +107,18 @@ fn test_register_fleet_creates_profile_with_expected_fields() {
     assert_eq!(profile.owner, owner);
     assert_eq!(profile.treasury, treasury);
     assert_eq!(profile.total_active_drivers, 0);
+}
+
+#[test]
+fn test_register_fleet_rejects_owner_as_treasury() {
+    let (env, client, _admin) = setup_test();
+    let owner = Address::generate(&env);
+
+    let result = client.try_register_fleet(&owner, &owner);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration"),
+    }
 }
 
 #[test]
@@ -158,6 +176,22 @@ fn test_admin_reassign_fleet_owner_resets_signers() {
     client.configure_signers(&owner, &fleet_id, &signers, &2u32, &soroban_sdk::Vec::new(&env));
 
     client.admin_reassign_fleet_owner(&admin, &fleet_id, &new_owner);
+    assert_eq!(client.get_fleet(&fleet_id).owner, owner);
+    assert_eq!(
+        client
+            .get_pending_fleet_owner_reassignment(&fleet_id)
+            .unwrap()
+            .new_owner,
+        new_owner
+    );
+    let attacker = Address::generate(&env);
+    let wrong_acceptor = client.try_accept_fleet_owner_reassignment(&attacker, &fleet_id);
+    match wrong_acceptor {
+        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
+        _ => panic!("Expected only the proposed owner to accept reassignment"),
+    }
+    assert_eq!(client.get_fleet(&fleet_id).owner, owner);
+    client.accept_fleet_owner_reassignment(&new_owner, &fleet_id);
 
     let profile = client.get_fleet(&fleet_id);
     assert_eq!(profile.owner, new_owner);
@@ -176,11 +210,12 @@ fn test_admin_reassign_fleet_owner_requires_admin() {
 
     let result = client.try_admin_reassign_fleet_owner(&attacker, &fleet_id, &new_owner);
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
-        _ => panic!("Expected FleetError::Unauthorized"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
     }
 
     assert_eq!(client.get_fleet(&fleet_id).owner, owner);
+    assert_eq!(client.get_pending_fleet_owner_reassignment(&fleet_id), None);
 }
 
 #[test]
@@ -218,6 +253,11 @@ fn test_admin_reassign_fleet_owner_clears_pending_treasury_change() {
     );
 
     client.admin_reassign_fleet_owner(&admin, &fleet_id, &new_owner);
+    assert_eq!(
+        client.get_pending_treasury_update(&fleet_id).unwrap().treasury,
+        malicious_treasury
+    );
+    client.accept_fleet_owner_reassignment(&new_owner, &fleet_id);
 
     // The in-flight proposal is gone, so it can never be confirmed later.
     assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
@@ -242,8 +282,38 @@ fn test_admin_reassign_fleet_owner_without_pending_treasury_change() {
     let new_owner = Address::generate(&env);
 
     client.admin_reassign_fleet_owner(&admin, &fleet_id, &new_owner);
+    client.accept_fleet_owner_reassignment(&new_owner, &fleet_id);
 
     assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+    assert_eq!(client.get_fleet(&fleet_id).treasury, treasury);
+}
+
+#[test]
+fn test_admin_reassign_fleet_owner_rejects_treasury_address() {
+    let (env, client, admin) = setup_test();
+    let (fleet_id, _owner, treasury) = register_fleet(&env, &client);
+
+    let result = client.try_admin_reassign_fleet_owner(&admin, &fleet_id, &treasury);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration"),
+    }
+}
+
+#[test]
+fn test_admin_force_update_treasury_rejects_owner_and_current_treasury() {
+    let (env, client, admin) = setup_test();
+    let (fleet_id, owner, treasury) = register_fleet(&env, &client);
+
+    for invalid_treasury in [&owner, &treasury] {
+        let result =
+            client.try_admin_force_update_treasury(&admin, &fleet_id, invalid_treasury);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            _ => panic!("Expected FleetError::InvalidConfiguration"),
+        }
+    }
+
     assert_eq!(client.get_fleet(&fleet_id).treasury, treasury);
 }
 
@@ -256,8 +326,8 @@ fn test_admin_force_update_treasury_requires_admin() {
 
     let result = client.try_admin_force_update_treasury(&attacker, &fleet_id, &new_treasury);
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
-        _ => panic!("Expected FleetError::Unauthorized"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
     }
 
     assert_eq!(client.get_fleet(&fleet_id).treasury, treasury);
@@ -287,6 +357,27 @@ fn test_update_fleet_treasury_does_not_apply_immediately() {
 }
 
 #[test]
+fn test_update_fleet_treasury_rejects_owner_and_current_treasury() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, treasury) = register_fleet(&env, &client);
+
+    for invalid_treasury in [&owner, &treasury] {
+        let result = client.try_update_fleet_treasury(
+            &owner,
+            &fleet_id,
+            invalid_treasury,
+            &no_co_signers(&env),
+        );
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+            _ => panic!("Expected FleetError::InvalidConfiguration"),
+        }
+    }
+
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+}
+
+#[test]
 fn test_update_fleet_treasury_emits_proposed_event_immediately() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, owner, treasury) = register_fleet(&env, &client);
@@ -308,7 +399,7 @@ fn test_update_fleet_treasury_emits_proposed_event_immediately() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_update_fleet_treasury_rejects_non_owner() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, _owner, _treasury) = register_fleet(&env, &client);
@@ -319,7 +410,7 @@ fn test_update_fleet_treasury_rejects_non_owner() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #9)")]
+#[should_panic(expected = "Error(Contract, #13)")]
 fn test_confirm_fleet_treasury_update_before_timelock_panics() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
@@ -419,6 +510,26 @@ fn test_pending_treasury_survives_rejected_confirmation_after_deactivation() {
     assert_eq!(client.get_fleet(&fleet_id).treasury, new_treasury);
 }
 
+#[test]
+fn test_reactivate_fleet_extends_instance_ttl() {
+    use soroban_sdk::testutils::Deployer as _;
+
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    client.deactivate_fleet(&owner, &fleet_id);
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += ttl::LEDGER_TTL_EXTEND_TO - 10;
+    });
+    client.reactivate_fleet(&owner, &fleet_id);
+
+    let instance_ttl = env.deployer().get_contract_instance_ttl(&client.address);
+    assert!(
+        instance_ttl >= ttl::LEDGER_TTL_THRESHOLD,
+        "reactivate_fleet must extend the instance TTL (got {instance_ttl})"
+    );
+}
+
 // ── Issue #68 tests — add_driver_to_fleet ────────────────────────────────────
 
 #[test]
@@ -497,7 +608,7 @@ fn test_cancel_invite_allows_immediate_reinvite() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_cancel_invite_non_signer_is_rejected() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
@@ -535,7 +646,7 @@ fn test_cancel_invite_on_active_driver_panics() {
 // Issue #74 — Fleet Owner Authorization ─────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_add_driver_non_owner_is_rejected() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, _owner, _treasury) = register_fleet(&env, &client);
@@ -725,7 +836,7 @@ fn test_remove_driver_not_in_fleet_panics() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_remove_driver_unauthorized_caller_panics() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
@@ -762,7 +873,7 @@ fn test_roster_full_lifecycle_add_accept_remove() {
     );
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 1);
     assert_eq!(
-        client.get_fleet_roster(&fleet_id, &0u32, &100u32),
+        client.get_fleet_roster(&fleet_id, &0u32, &100u32).drivers,
         soroban_sdk::vec![&env, driver.clone()]
     );
 
@@ -773,7 +884,10 @@ fn test_roster_full_lifecycle_add_accept_remove() {
         Some(DriverFleetStatus::Removed)
     );
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &100u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
 }
 
 #[test]
@@ -838,6 +952,7 @@ fn test_roster_empty_for_unknown_fleet() {
 
     assert!(client
         .get_fleet_roster(&unknown_fleet_id, &0u32, &100u32)
+        .drivers
         .is_empty());
 }
 
@@ -850,7 +965,10 @@ fn test_cancelled_invite_is_not_in_roster() {
     client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
     client.cancel_invite(&owner, &fleet_id, &driver, &no_co_signers(&env));
 
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &100u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
     // Issue #440: the invite record is preserved as a terminal `Removed`
     // state rather than being deleted, so cancelled invites remain auditable.
     assert_eq!(
@@ -954,6 +1072,34 @@ fn test_get_payout_address_falls_back_when_fleet_profile_is_missing() {
     assert_eq!(event.driver, driver);
 }
 
+/// Regression: an *inactive* (deactivated) fleet profile is a routing
+/// fallback too, and must publish `payout_routing_fallback` just like the
+/// missing-profile case above — previously it returned the driver address
+/// silently.
+#[test]
+fn test_get_payout_address_falls_back_when_fleet_is_deactivated() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+
+    client.deactivate_fleet(&owner, &fleet_id);
+    assert!(!client.get_fleet(&fleet_id).active);
+
+    // The driver is still an active fleet member, but the fleet itself is
+    // inactive, so payouts fall back to the driver — with the event emitted.
+    assert_eq!(client.get_payout_address(&driver, &fleet_id), driver);
+    let last_event = last_event(&env);
+    let topic: Symbol = Symbol::try_from_val(&env, &last_event.1.get(0).unwrap()).unwrap();
+    assert_eq!(topic, Symbol::new(&env, "payout_routing_fallback"));
+    let event: PayoutRoutingFallbackEvent =
+        PayoutRoutingFallbackEvent::try_from_val(&env, &last_event.2).unwrap();
+    assert_eq!(event.fleet_id, fleet_id);
+    assert_eq!(event.driver, driver);
+}
+
 // ── Issue #110 tests — set_identity_contract coverage ─────────────────────────
 
 #[test]
@@ -962,6 +1108,16 @@ fn test_set_identity_contract_admin_success() {
 
     let identity_id = env.register(IdentityReputationContract, ());
     client.set_identity_contract(&admin, &identity_id);
+    assert_eq!(client.get_identity_contract(), None);
+    assert_eq!(
+        client.get_pending_identity_contract().unwrap().address,
+        identity_id
+    );
+
+    let too_early = client.try_confirm_identity_contract();
+    assert!(too_early.is_err());
+    advance_peer_contract_change_timelock(&env);
+    client.confirm_identity_contract();
 
     let stored: Address = env.as_contract(&client.address, || {
         env.storage()
@@ -973,7 +1129,7 @@ fn test_set_identity_contract_admin_success() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_set_identity_contract_unauthorized_caller_panics() {
     let (env, client, _admin) = setup_test();
 
@@ -993,6 +1149,8 @@ fn test_register_fleet_twice_same_owner_with_identity_contract() {
         identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_id);
 
     client.set_identity_contract(&admin, &identity_id);
+    advance_peer_contract_change_timelock(&env);
+    client.confirm_identity_contract();
 
     let owner = Address::generate(&env);
     let treasury_a = Address::generate(&env);
@@ -1018,6 +1176,8 @@ fn test_register_fleet_for_existing_driver_succeeds() {
         identity_reputation_contract::IdentityReputationContractClient::new(&env, &identity_id);
 
     client.set_identity_contract(&admin, &identity_id);
+    advance_peer_contract_change_timelock(&env);
+    client.confirm_identity_contract();
 
     let owner = Address::generate(&env);
     identity_client.register_driver(&owner);
@@ -1281,7 +1441,7 @@ fn test_configure_signers_requires_threshold() {
     // Fails without co-signers
     let result = client.try_configure_signers(&owner, &fleet_id, &new_signers, &1u32, &soroban_sdk::Vec::new(&env));
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
         _ => panic!("Expected threshold error"),
     }
 
@@ -1310,8 +1470,8 @@ fn test_configure_signers_unauthorized_not_owner() {
 
     let result = client.try_configure_signers(&attacker, &fleet_id, &new_signers, &2u32, &soroban_sdk::Vec::new(&env));
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
-        _ => panic!("Expected FleetError::Unauthorized"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
     }
 }
 
@@ -1350,8 +1510,8 @@ fn test_update_fleet_treasury_unauthorized_not_signer() {
     let result =
         client.try_update_fleet_treasury(&attacker, &fleet_id, &new_treasury, &no_co_signers(&env));
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
-        _ => panic!("Expected FleetError::Unauthorized"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
     }
 }
 
@@ -1392,6 +1552,35 @@ fn test_configure_signers_rejects_invalid_threshold() {
         Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
         _ => panic!("Expected FleetError::InvalidConfiguration"),
     }
+}
+
+#[test]
+fn test_configure_signers_rejects_duplicate_addresses() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer_b = Address::generate(&env);
+
+    let mut duplicate_signers = soroban_sdk::Vec::new(&env);
+    duplicate_signers.push_back(owner.clone());
+    duplicate_signers.push_back(owner.clone());
+    duplicate_signers.push_back(signer_b);
+
+    let result = client.try_configure_signers(
+        &owner,
+        &fleet_id,
+        &duplicate_signers,
+        &3u32,
+        &soroban_sdk::Vec::new(&env),
+    );
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration for duplicate signers"),
+    }
+
+    let (signers, threshold) = client.get_fleet_signers(&fleet_id);
+    assert_eq!(signers.len(), 1);
+    assert_eq!(signers.get(0).unwrap(), owner);
+    assert_eq!(threshold, 1);
 }
 
 #[test]
@@ -1462,8 +1651,8 @@ fn test_add_driver_unauthorized_not_signer() {
     let result =
         client.try_add_driver_to_fleet(&attacker, &fleet_id, &driver, &no_co_signers(&env));
     match result {
-        Err(Ok(err)) => assert_eq!(err, FleetError::Unauthorized.into()),
-        _ => panic!("Expected FleetError::Unauthorized"),
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::Unauthorized.into()),
+        _ => panic!("Expected FaniLabError::Unauthorized"),
     }
 }
 
@@ -1508,6 +1697,58 @@ fn test_remove_driver_not_signer_but_is_driver() {
 
     let status = client.get_driver_fleet_status(&fleet_id, &driver);
     assert_eq!(status, Some(DriverFleetStatus::Removed));
+}
+
+#[test]
+fn test_driver_self_removal_removes_them_from_signers() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(driver.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &1u32, &no_co_signers(&env));
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+    client.remove_driver_from_fleet(&fleet_id, &driver, &driver, &no_co_signers(&env));
+
+    let (remaining_signers, threshold) = client.get_fleet_signers(&fleet_id);
+    assert_eq!(remaining_signers, soroban_sdk::vec![&env, owner]);
+    assert_eq!(threshold, 1);
+    assert_eq!(
+        client.get_driver_fleet_status(&fleet_id, &driver),
+        Some(DriverFleetStatus::Removed)
+    );
+}
+
+#[test]
+fn test_driver_cannot_self_remove_if_signer_threshold_would_be_invalid() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let driver = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(driver.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &driver);
+
+    let result =
+        client.try_remove_driver_from_fleet(&fleet_id, &driver, &driver, &no_co_signers(&env));
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration"),
+    }
+
+    assert_eq!(
+        client.get_driver_fleet_status(&fleet_id, &driver),
+        Some(DriverFleetStatus::Active)
+    );
+    assert_eq!(client.get_fleet_signers(&fleet_id).0, signers);
 }
 
 // ── Cross-contract integration tests ──────────────────────────────────────────
@@ -1598,6 +1839,8 @@ fn test_full_protocol_happy_path() {
     let fleet = FleetManagementContractClient::new(&env, &fleet_id);
     fleet.init(&admin);
     fleet.set_escrow_contract(&admin, &escrow_id);
+    advance_peer_contract_change_timelock(&env);
+    fleet.confirm_escrow_contract();
 
     let delivery_id = env.register(DeliveryContract, ());
     let delivery = delivery_contract::DeliveryContractClient::new(&env, &delivery_id);
@@ -1610,6 +1853,8 @@ fn test_full_protocol_happy_path() {
     identity.init(&admin, &delivery_id, &dispute_id);
     delivery.set_identity_reputation_contract(&admin, &identity_id);
     fleet.set_identity_contract(&admin, &identity_id);
+    advance_peer_contract_change_timelock(&env);
+    fleet.confirm_identity_contract();
 
     let owner = Address::generate(&env);
     let treasury = Address::generate(&env);
@@ -1694,7 +1939,7 @@ fn test_admin_can_deactivate_fleet() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #3)")]
+#[should_panic(expected = "Error(Contract, #1)")]
 fn test_deactivate_fleet_rejects_unauthorized_caller() {
     let (env, client, _admin) = setup_test();
     let (fleet_id, _owner, _treasury) = register_fleet(&env, &client);
@@ -1764,7 +2009,10 @@ fn test_accept_fleet_invite_after_deactivation_leaves_roster_unchanged() {
         .is_err());
 
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
-    assert!(client.get_fleet_roster(&fleet_id, &0u32, &10u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &10u32)
+        .drivers
+        .is_empty());
 }
 
 /// A reactivated fleet accepts its outstanding invite again.
@@ -1828,17 +2076,17 @@ fn test_get_fleet_roster_respects_page_limit() {
     let drivers = fill_roster(&env, &client, &fleet_id, &owner, 5);
 
     let page = client.get_fleet_roster(&fleet_id, &0u32, &2u32);
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.drivers.len(), 2);
     assert_eq!(
-        page,
+        page.drivers,
         soroban_sdk::vec![&env, drivers[0].clone(), drivers[1].clone()]
     );
 
     // Second page continues where the first stopped.
     let page2 = client.get_fleet_roster(&fleet_id, &2u32, &2u32);
-    assert_eq!(page2.len(), 2);
+    assert_eq!(page2.drivers.len(), 2);
     assert_eq!(
-        page2,
+        page2.drivers,
         soroban_sdk::vec![&env, drivers[2].clone(), drivers[3].clone()]
     );
 }
@@ -1855,17 +2103,20 @@ fn test_get_fleet_roster_limit_is_capped_at_max_page_size() {
     // A caller asking for everything gets at most MAX_ROSTER_PAGE_SIZE entries,
     // which is what keeps this call within Soroban's ledger read-entry limits.
     let oversized = client.get_fleet_roster(&fleet_id, &0u32, &u32::MAX);
-    assert_eq!(oversized.len(), MAX_ROSTER_PAGE_SIZE);
-    assert_eq!(oversized.get(0).unwrap(), drivers[0]);
+    assert_eq!(oversized.drivers.len(), MAX_ROSTER_PAGE_SIZE);
+    assert_eq!(oversized.drivers.get(0).unwrap(), drivers[0]);
     assert_eq!(
-        oversized.get(MAX_ROSTER_PAGE_SIZE - 1).unwrap(),
+        oversized.drivers.get(MAX_ROSTER_PAGE_SIZE - 1).unwrap(),
         drivers[MAX_ROSTER_PAGE_SIZE as usize - 1]
     );
 
     // The next page picks up exactly where the capped page stopped.
     let next = client.get_fleet_roster(&fleet_id, &MAX_ROSTER_PAGE_SIZE, &u32::MAX);
-    assert_eq!(next.len(), roster_size - MAX_ROSTER_PAGE_SIZE);
-    assert_eq!(next.get(0).unwrap(), drivers[MAX_ROSTER_PAGE_SIZE as usize]);
+    assert_eq!(next.drivers.len(), roster_size - MAX_ROSTER_PAGE_SIZE);
+    assert_eq!(
+        next.drivers.get(0).unwrap(),
+        drivers[MAX_ROSTER_PAGE_SIZE as usize]
+    );
 }
 
 #[test]
@@ -1874,9 +2125,13 @@ fn test_get_fleet_roster_offset_past_end_returns_empty() {
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
     fill_roster(&env, &client, &fleet_id, &owner, 2);
 
-    assert!(client.get_fleet_roster(&fleet_id, &2u32, &10u32).is_empty());
+    assert!(client
+        .get_fleet_roster(&fleet_id, &2u32, &10u32)
+        .drivers
+        .is_empty());
     assert!(client
         .get_fleet_roster(&fleet_id, &50u32, &10u32)
+        .drivers
         .is_empty());
 }
 
@@ -1887,11 +2142,88 @@ fn test_get_fleet_roster_limit_beyond_active_count_is_clamped() {
     let drivers = fill_roster(&env, &client, &fleet_id, &owner, 3);
 
     let page = client.get_fleet_roster(&fleet_id, &1u32, &100u32);
-    assert_eq!(page.len(), 2);
+    assert_eq!(page.drivers.len(), 2);
     assert_eq!(
-        page,
+        page.drivers,
         soroban_sdk::vec![&env, drivers[1].clone(), drivers[2].clone()]
     );
+}
+
+// ── Issue #836 — roster generation for consistent multi-page reads ───────────
+
+/// A client paging through the roster must be able to detect that membership
+/// changed between page reads: removing a driver swaps the last member into
+/// the vacated slot, so the generation returned with each page changes and the
+/// client knows to restart enumeration from offset 0.
+#[test]
+fn test_roster_generation_changes_on_removal_between_page_reads() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let drivers = fill_roster(&env, &client, &fleet_id, &owner, 4);
+
+    // First page of a paged read.
+    let page1 = client.get_fleet_roster(&fleet_id, &0u32, &2u32);
+    assert_eq!(
+        page1.drivers,
+        soroban_sdk::vec![&env, drivers[0].clone(), drivers[1].clone()]
+    );
+    let generation_before = page1.generation;
+
+    // Membership changes mid-enumeration: removing drivers[0] swaps the last
+    // member into slot 0, shifting the remaining entries.
+    client.remove_driver_from_fleet(&fleet_id, &owner, &drivers[0], &no_co_signers(&env));
+
+    // The next page reports a different generation, so the client can detect
+    // that its pages describe different snapshots and restart enumeration.
+    let page2 = client.get_fleet_roster(&fleet_id, &2u32, &2u32);
+    assert_ne!(page2.generation, generation_before);
+
+    // Restarting enumeration from offset 0 with the new generation yields a
+    // consistent snapshot of the current membership.
+    let restarted = client.get_fleet_roster(&fleet_id, &0u32, &10u32);
+    assert_eq!(restarted.generation, page2.generation);
+    assert_eq!(restarted.drivers.len(), 3);
+    assert!(!restarted.drivers.contains(&drivers[0]));
+}
+
+// ── Issue #837 — non-panicking fleet existence query ─────────────────────────
+
+#[test]
+fn test_has_fleet_returns_false_for_unknown_id() {
+    let (_env, client, _admin) = setup_test();
+    assert!(!client.has_fleet(&999));
+}
+
+#[test]
+fn test_has_fleet_returns_true_for_active_and_inactive_fleets() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+    assert!(client.has_fleet(&fleet_id));
+
+    client.deactivate_fleet(&owner, &fleet_id);
+    assert!(!client.get_fleet(&fleet_id).active);
+    assert!(client.has_fleet(&fleet_id));
+}
+
+#[test]
+fn test_has_fleet_distinguishes_empty_roster_from_unknown_fleet() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, _owner, _treasury) = register_fleet(&env, &client);
+
+    // Both an empty existing fleet and an unknown fleet return an empty roster.
+    assert!(client
+        .get_fleet_roster(&fleet_id, &0u32, &100u32)
+        .drivers
+        .is_empty());
+    assert!(client
+        .get_fleet_roster(&999u64, &0u32, &100u32)
+        .drivers
+        .is_empty());
+
+    // `has_fleet` disambiguates the two cases.
+    assert!(client.has_fleet(&fleet_id));
+    assert!(!client.has_fleet(&999u64));
 }
 
 // ── Issue #451 tests — accept_fleet_invite requires a registered driver ──────
@@ -1907,17 +2239,16 @@ fn setup_with_identity(
 ) -> identity_reputation_contract::IdentityReputationContractClient<'static> {
     let identity_id = env.register(IdentityReputationContract, ());
     client.set_identity_contract(admin, &identity_id);
+    advance_peer_contract_change_timelock(env);
+    client.confirm_identity_contract();
     identity_reputation_contract::IdentityReputationContractClient::new(env, &identity_id)
 }
 
-/// The core regression test for #451: an address that was invited but never
-/// registered in the identity/reputation contract must NOT be able to promote
-/// itself to `Active`. Such an address can never legally complete a delivery,
-/// so allowing it in permanently wastes one of the `MAX_ROSTER_SIZE`-bounded
-/// roster slots and costs the fleet owner gas to evict later.
+/// Reject unregistered addresses before creating an invitation, since they
+/// can never legally complete a delivery and would otherwise occupy a roster
+/// slot after acceptance becomes possible.
 #[test]
-#[should_panic(expected = "Error(Contract, #13)")] // FleetError::DriverNotRegistered
-fn test_accept_invite_rejected_for_unregistered_driver() {
+fn test_add_invite_rejected_for_unregistered_driver() {
     let (env, client, admin) = setup_test();
     let identity = setup_with_identity(&env, &client, &admin);
 
@@ -1925,19 +2256,21 @@ fn test_accept_invite_rejected_for_unregistered_driver() {
     let unregistered = Address::generate(&env);
     assert!(!identity.has_driver_profile(&unregistered));
 
-    client.add_driver_to_fleet(&owner, &fleet_id, &unregistered, &no_co_signers(&env));
-    // The invite is genuinely Pending, so the only thing that can reject this
-    // is the registration check.
+    let result =
+        client.try_add_driver_to_fleet(&owner, &fleet_id, &unregistered, &no_co_signers(&env));
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::DriverNotRegistered.into()),
+        _ => panic!("Expected FleetError::DriverNotRegistered"),
+    }
+
     assert_eq!(
         client.get_driver_fleet_status(&fleet_id, &unregistered),
-        Some(DriverFleetStatus::Pending)
+        None
     );
-
-    client.accept_fleet_invite(&fleet_id, &unregistered);
+    assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
 }
 
-/// The same unregistered address must still be able to accept after registering
-/// — the check gates on profile existence, not on a permanent blacklist.
+/// Once registered, a driver can receive and accept an invitation.
 #[test]
 fn test_accept_invite_succeeds_once_driver_registers() {
     let (env, client, admin) = setup_test();
@@ -1946,8 +2279,8 @@ fn test_accept_invite_succeeds_once_driver_registers() {
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
     let driver = Address::generate(&env);
 
-    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
     identity.register_driver(&driver);
+    client.add_driver_to_fleet(&owner, &fleet_id, &driver, &no_co_signers(&env));
     client.accept_fleet_invite(&fleet_id, &driver);
 
     assert_eq!(
@@ -1957,26 +2290,38 @@ fn test_accept_invite_succeeds_once_driver_registers() {
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 1);
 }
 
-/// A rejected acceptance must leave no trace: the invite stays `Pending` and no
-/// roster slot is consumed, so the fleet owner is never billed to evict the
-/// address.
+/// A rejected invitation must leave no trace, and the same address can be
+/// invited after registration without an eviction or cleanup transaction.
 #[test]
-fn test_rejected_acceptance_does_not_consume_roster_slot() {
+fn test_rejected_invitation_leaves_no_slot_and_can_be_retried() {
     let (env, client, admin) = setup_test();
-    let _identity = setup_with_identity(&env, &client, &admin);
+    let identity = setup_with_identity(&env, &client, &admin);
 
     let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
     let unregistered = Address::generate(&env);
-    client.add_driver_to_fleet(&owner, &fleet_id, &unregistered, &no_co_signers(&env));
 
-    let result = client.try_accept_fleet_invite(&fleet_id, &unregistered);
+    let result = client.try_add_driver_to_fleet(
+        &owner,
+        &fleet_id,
+        &unregistered,
+        &no_co_signers(&env),
+    );
     assert!(result.is_err());
 
     assert_eq!(
         client.get_driver_fleet_status(&fleet_id, &unregistered),
-        Some(DriverFleetStatus::Pending)
+        None
     );
     assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 0);
+
+    identity.register_driver(&unregistered);
+    client.add_driver_to_fleet(&owner, &fleet_id, &unregistered, &no_co_signers(&env));
+    client.accept_fleet_invite(&fleet_id, &unregistered);
+    assert_eq!(
+        client.get_driver_fleet_status(&fleet_id, &unregistered),
+        Some(DriverFleetStatus::Active)
+    );
+    assert_eq!(client.get_fleet(&fleet_id).total_active_drivers, 1);
 }
 
 /// Deployments that never configure an identity contract keep the pre-#451
@@ -1994,4 +2339,277 @@ fn test_accept_invite_unrestricted_without_identity_contract() {
         client.get_driver_fleet_status(&fleet_id, &driver),
         Some(DriverFleetStatus::Active)
     );
+}
+
+// ── Issue #835 tests — submitted co-signer bound ─────────────────────────────
+
+/// Build a co-signer vector of `len` entries, cycling through `pool` so the
+/// vector can be made arbitrarily long without allocating many addresses.
+fn co_signers_of_len(
+    env: &Env,
+    pool: &[Address],
+    len: u32,
+) -> soroban_sdk::Vec<Address> {
+    let mut co_signers = soroban_sdk::Vec::new(env);
+    for i in 0..len {
+        co_signers.push_back(pool[(i as usize) % pool.len()].clone());
+    }
+    co_signers
+}
+
+/// A submitted co-signer list exactly at the bound is accepted and satisfies
+/// the threshold.
+#[test]
+fn test_co_signers_at_bound_is_accepted() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let pool = [signer2.clone()];
+    let co_signers = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST);
+    assert_eq!(co_signers.len(), MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+    assert_eq!(
+        client
+            .get_pending_treasury_update(&fleet_id)
+            .unwrap()
+            .treasury,
+        new_treasury
+    );
+}
+
+/// A submitted co-signer list one entry over the bound is rejected with the
+/// clear invalid-input error, before any authorization work is performed.
+#[test]
+fn test_co_signers_over_bound_is_rejected() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let pool = [signer2.clone()];
+    let co_signers = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST + 1);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration for oversized co-signer list"),
+    }
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+
+    // The bound is enforced before authorization: an unauthorized caller
+    // submitting an oversized list still gets the invalid-input error rather
+    // than Unauthorized.
+    let attacker = Address::generate(&env);
+    let result = client.try_update_fleet_treasury(&attacker, &fleet_id, &new_treasury, &co_signers);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FleetError::InvalidConfiguration.into()),
+        _ => panic!("Expected FleetError::InvalidConfiguration before authorization"),
+    }
+}
+
+/// Duplicate addresses in the submitted co-signer list are counted only once,
+/// so a list padded with repeats cannot satisfy a higher threshold.
+#[test]
+fn test_co_signers_duplicates_counted_once() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+    let signer3 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    signers.push_back(signer3.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &3u32, &no_co_signers(&env));
+
+    // `signer2` repeated many times still only counts as one co-signer.
+    let pool = [signer2.clone()];
+    let duplicates = co_signers_of_len(&env, &pool, MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &duplicates);
+    assert!(result.is_err());
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+
+    // Supplying the distinct third signer meets the threshold of 3.
+    let mut valid = soroban_sdk::Vec::new(&env);
+    valid.push_back(signer2.clone());
+    valid.push_back(signer3.clone());
+    client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &valid);
+    assert_eq!(
+        client
+            .get_pending_treasury_update(&fleet_id)
+            .unwrap()
+            .treasury,
+        new_treasury
+    );
+}
+
+/// Nonmember addresses in the submitted co-signer list contribute nothing to
+/// the threshold count.
+#[test]
+fn test_co_signers_nonmembers_contribute_nothing() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let signer2 = Address::generate(&env);
+
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(owner.clone());
+    signers.push_back(signer2.clone());
+    client.configure_signers(&owner, &fleet_id, &signers, &2u32, &no_co_signers(&env));
+
+    let mut outsiders = std::vec::Vec::new();
+    for _ in 0..4 {
+        outsiders.push(Address::generate(&env));
+    }
+    let nonmembers = co_signers_of_len(&env, &outsiders, MAX_CO_SIGNERS_PER_REQUEST);
+
+    let new_treasury = Address::generate(&env);
+    let result =
+        client.try_update_fleet_treasury(&owner, &fleet_id, &new_treasury, &nonmembers);
+    assert!(result.is_err());
+    assert_eq!(client.get_pending_treasury_update(&fleet_id), None);
+}
+
+/// Every valid configured quorum up to `MAX_SIGNERS_PER_FLEET` remains
+/// representable and can be satisfied by a submitted co-signer list within the
+/// bound.
+#[test]
+fn test_every_valid_quorum_up_to_max_signers_is_representable() {
+    let (env, client, _admin) = setup_test();
+
+    for threshold in 1..=MAX_SIGNERS_PER_FLEET {
+        let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+
+        let mut signers = soroban_sdk::Vec::new(&env);
+        signers.push_back(owner.clone());
+        while signers.len() < MAX_SIGNERS_PER_FLEET {
+            signers.push_back(Address::generate(&env));
+        }
+        client.configure_signers(
+            &owner,
+            &fleet_id,
+            &signers,
+            &threshold,
+            &no_co_signers(&env),
+        );
+
+        // The primary caller counts as one signer; supply the remaining
+        // `threshold - 1` distinct co-signers.
+        let mut co_signers = soroban_sdk::Vec::new(&env);
+        for i in 1..threshold {
+            co_signers.push_back(signers.get(i).unwrap());
+        }
+        assert!(co_signers.len() <= MAX_CO_SIGNERS_PER_REQUEST);
+
+        let new_treasury = Address::generate(&env);
+        client.update_fleet_treasury(&owner, &fleet_id, &new_treasury, &co_signers);
+        assert_eq!(
+            client
+                .get_pending_treasury_update(&fleet_id)
+                .unwrap()
+                .treasury,
+            new_treasury
+        );
+    }
+}
+
+// ── Issues #956 & #957: fleet event compatibility fixtures ───────────────────
+//
+// Each test below exercises the real contract emission path with
+// deterministic inputs, asserts the decoded `Val` shape directly, and prints
+// the emitted event's topics and data as base64 Stellar XDR for capture into
+// `sdk/typescript/fixtures/events/*.json`. See that directory's README for
+// the full regeneration procedure.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #956 — `reactivate_fleet` emits `fleet_reactivated` as
+/// `shared_types::FleetReactivatedEvent { fleet_id, caller }`.
+#[test]
+fn fixture_fleet_reactivated_event_xdr() {
+    let (env, client, _admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    client.deactivate_fleet(&owner, &fleet_id);
+    client.reactivate_fleet(&owner, &fleet_id);
+    assert!(client.get_fleet(&fleet_id).active);
+
+    let (_contract, topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "fleet_reactivated"));
+    let decoded = FleetReactivatedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.fleet_id, fleet_id);
+    assert_eq!(decoded.caller, owner);
+
+    print_event_fixture_xdr(&env, "fleet_reactivated.json");
+}
+
+/// Issue #957 — `accept_fleet_owner_reassignment` (following an admin
+/// proposal via `admin_reassign_fleet_owner`) emits `fleet_owner_reassigned`
+/// as `shared_types::FleetOwnerReassignedEvent { fleet_id, admin, old_owner,
+/// new_owner }`.
+#[test]
+fn fixture_fleet_owner_reassigned_event_xdr() {
+    let (env, client, admin) = setup_test();
+    let (fleet_id, owner, _treasury) = register_fleet(&env, &client);
+    let new_owner = Address::generate(&env);
+
+    client.admin_reassign_fleet_owner(&admin, &fleet_id, &new_owner);
+    client.accept_fleet_owner_reassignment(&new_owner, &fleet_id);
+    assert_eq!(client.get_fleet(&fleet_id).owner, new_owner);
+
+    let (_contract, topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "fleet_owner_reassigned"));
+    let decoded = FleetOwnerReassignedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.fleet_id, fleet_id);
+    assert_eq!(decoded.admin, admin);
+    assert_eq!(decoded.old_owner, owner);
+    assert_eq!(decoded.new_owner, new_owner);
+
+    print_event_fixture_xdr(&env, "fleet_owner_reassigned.json");
 }

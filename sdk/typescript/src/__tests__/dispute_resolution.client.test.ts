@@ -53,6 +53,18 @@ describe('DisputeResolutionClient evidence hash decoding', () => {
     expect(Buffer.from(args[2].value).toString('hex')).toBe(EVIDENCE_HASH_HEX);
   });
 
+  test('acceptAdmin invokes the nominee-confirmed bootstrap endpoint', async () => {
+    callMock.mockResolvedValue(undefined);
+
+    await client.acceptAdmin({ newAdmin: submitter });
+
+    expect(callMock).toHaveBeenCalledWith(
+      'accept_admin',
+      [{ kind: 'address', value: submitter }],
+      undefined
+    );
+  });
+
   test('getDispute round-trips an added evidence hash back as hex', async () => {
     callMock.mockResolvedValueOnce(undefined);
     callMock.mockResolvedValueOnce({
@@ -94,5 +106,24 @@ describe('DisputeResolutionClient evidence hash decoding', () => {
     expect(dispute.evidenceHashes).toEqual([]);
     expect(dispute.deliveryId).toBe(9n);
     expect(dispute.status).toBe(DisputeStatus.Open);
+  });
+
+  test('hasDispute calls the presence getter with a u64 delivery ID', async () => {
+    callMock.mockResolvedValue(true);
+
+    await expect(client.hasDispute(9n)).resolves.toBe(true);
+
+    expect(callMock).toHaveBeenCalledWith('has_dispute', [{ kind: 'u64', value: 9n }], undefined);
+  });
+
+  test('getDisputesPage converts the page to contract offset and decodes delivery IDs', async () => {
+    callMock.mockResolvedValue([9n, 10n]);
+
+    await expect(client.getDisputesPage(2, 5)).resolves.toEqual([9n, 10n]);
+
+    expect(callMock).toHaveBeenCalledWith('get_disputes_page', [
+      { kind: 'u32', value: 10 },
+      { kind: 'u32', value: 5 },
+    ], undefined);
   });
 });

@@ -4,17 +4,13 @@
 
 import * as DeliveryTypes from '../types/delivery.types';
 import { ContractInvokeOptions } from '../types/common.types';
-import { ContractInvoker, address, bool, map, string, symbol, u32, u64 } from './invoker';
+import { ContractInvoker, ScVal, address, bool, map, string, symbol, u32, u64, vec } from './invoker';
 
 export class DeliveryClient {
   private readonly invoker: ContractInvoker;
-  private identityInvoker?: ContractInvoker;
 
   constructor(contractId: string, options: ContractInvokeOptions = {}) {
     this.invoker = new ContractInvoker(contractId, options);
-    if (options.identityContractId) {
-      this.identityInvoker = new ContractInvoker(options.identityContractId, options);
-    }
   }
 
   /**
@@ -29,7 +25,6 @@ export class DeliveryClient {
     if (!admin) {
       throw new Error('Delivery initialization requires options.sourceAccount as admin');
     }
-    this.identityInvoker = new ContractInvoker(identityContractId, options);
     await this.invoker.call('init', [address(admin), address(escrowContractId)], options);
     await this.invoker.call(
       'set_identity_reputation_contract',
@@ -49,7 +44,6 @@ export class DeliveryClient {
     if (!admin) {
       throw new Error('setIdentityReputationContract requires options.sourceAccount as admin');
     }
-    this.identityInvoker = new ContractInvoker(identityContractId, options);
     await this.invoker.call(
       'set_identity_reputation_contract',
       [address(admin), address(identityContractId)],
@@ -75,6 +69,10 @@ export class DeliveryClient {
     );
   }
 
+  async confirmEscrowContract(options?: ContractInvokeOptions): Promise<void> {
+    await this.invoker.call('confirm_escrow_contract', [], options);
+  }
+
   /**
    * Create a new delivery
    */
@@ -98,7 +96,7 @@ export class DeliveryClient {
     );
     const result = await this.invoker.call(
       'create_deliveries_batch',
-      [address(params.sender), address(params.recipient), metadatas],
+      [address(params.sender), address(params.recipient), vec(metadatas)],
       options
     );
     return decodeIds(result);
@@ -236,157 +234,174 @@ export class DeliveryClient {
   }
 
   /**
-   * Check if a driver is registered
+   * Get deliveries by sender index
    */
-  async isDriverRegistered(driver: string): Promise<boolean> {
-    return Boolean(await this.identity().call('has_driver_profile', [address(driver)], undefined));
+  async getDeliveriesBySender(
+    sender: string,
+    options?: ContractInvokeOptions
+  ): Promise<DeliveryTypes.DeliveryPage> {
+    return decodeDeliveryPage(await this.invoker.call('get_deliveries_by_sender', [address(sender)], options));
   }
 
   /**
-   * Check if a user is registered
+   * Get deliveries by recipient index
    */
-  async isUserRegistered(user: string): Promise<boolean> {
-    try {
-      await this.identity().call('get_user_profile', [address(user)], undefined);
-      return true;
-    } catch {
-      return false;
-    }
+  async getDeliveriesByRecipient(
+    recipient: string,
+    options?: ContractInvokeOptions
+  ): Promise<DeliveryTypes.DeliveryPage> {
+    return decodeDeliveryPage(await this.invoker.call('get_deliveries_by_recipient', [address(recipient)], options));
   }
 
   /**
-   * Get all deliveries for a sender
+   * Get deliveries by driver index
    */
-  async getDeliveriesBySender(sender: string): Promise<bigint[]> {
-    return decodeIds(await this.invoker.call('get_deliveries_by_sender', [address(sender)], undefined));
+  async getDeliveriesByDriver(
+    driver: string,
+    options?: ContractInvokeOptions
+  ): Promise<DeliveryTypes.DeliveryPage> {
+    return decodeDeliveryPage(await this.invoker.call('get_deliveries_by_driver', [address(driver)], options));
   }
 
   /**
-   * Get all deliveries for a recipient
+   * Get the total number of deliveries
    */
-  async getDeliveriesByRecipient(recipient: string): Promise<bigint[]> {
-    return decodeIds(await this.invoker.call('get_deliveries_by_recipient', [address(recipient)], undefined));
-  }
-
-  /**
-   * Get all deliveries for a driver
-   */
-  async getDeliveriesByDriver(driver: string): Promise<bigint[]> {
-    const result = await this.invoker.call('get_deliveries_by_driver', [address(driver)], undefined);
-    return decodeIds(result);
-  }
-
-  private identity(): ContractInvoker {
-    if (!this.identityInvoker) {
-      throw new Error('Identity contract is not configured');
-    }
-    return this.identityInvoker;
+  async getDeliveryCount(options?: ContractInvokeOptions): Promise<bigint> {
+    return BigInt(String(await this.invoker.call('get_delivery_count', [], options)));
   }
 }
 
-function decodeOptional(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value);
+const DELIVERY_STATUSES: ReadonlyArray<DeliveryTypes.DeliveryStatus> = [
+  DeliveryTypes.DeliveryStatus.Pending,
+  DeliveryTypes.DeliveryStatus.Active,
+  DeliveryTypes.DeliveryStatus.InTransit,
+  DeliveryTypes.DeliveryStatus.Delivered,
+  DeliveryTypes.DeliveryStatus.Cancelled,
+  DeliveryTypes.DeliveryStatus.Disputed,
+];
+
+function optionalNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  return Number(value);
 }
 
-function decodeIds(value: unknown): bigint[] {
-  return (value as unknown[]).map((id) => BigInt(String(id)));
+function decodeDelivery(raw: unknown): DeliveryTypes.DeliveryRecord {
+  const record = requireRecord(raw, 'delivery');
+  const status = requireField(record, 'status', 'delivery');
+  if (typeof status !== 'string' || !DELIVERY_STATUSES.includes(status as DeliveryTypes.DeliveryStatus)) {
+    throw new Error(
+      `Invalid delivery response: field 'status' has unexpected value ${JSON.stringify(status)}`
+    );
+  }
+  const metadata = requireRecord(record.metadata, 'delivery metadata');
+  const cargo = requireRecord(metadata.cargo_description, 'delivery cargo description');
+  return {
+    deliveryId: BigInt(String(record.delivery_id)),
+    sender: String(record.sender),
+    recipient: String(record.recipient),
+    driver: record.driver === null || record.driver === undefined ? undefined : String(record.driver),
+    status: status as DeliveryTypes.DeliveryStatus,
+    metadata: {
+      deliveryId: BigInt(String(metadata.delivery_id)),
+      pickupLocation: String(metadata.origin),
+      dropoffLocation: String(metadata.destination),
+      cargoDescription: {
+        weightGrams: Number(cargo.weight_grams),
+        category: cargo.category as DeliveryTypes.CargoCategory,
+        fragile: Boolean(cargo.fragile),
+      },
+      createdAt: optionalNumber(metadata.created_at),
+      estimatedDelivery: optionalNumber(metadata.estimated_delivery),
+    },
+    createdAt: Number(record.created_at),
+    deliveredAt: optionalNumber(record.delivered_at),
+    transitStartedAt: optionalNumber(record.transit_started_at),
+  };
 }
 
-function decodeDriverProfile(value: unknown): DeliveryTypes.DeliveryDriverProfile {
-  const record = value as Record<string, unknown>;
+function requireRecord(raw: unknown, context: string): Record<string, unknown> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`Invalid ${context} response: expected an object, got ${typeof raw}`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function requireField(record: Record<string, unknown>, field: string, context: string): unknown {
+  if (!(field in record) || record[field] === undefined || record[field] === null) {
+    throw new Error(`Invalid ${context} response: missing required field '${field}'`);
+  }
+  return record[field];
+}
+
+function decodeOptional(raw: unknown): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  return String(raw);
+}
+
+function decodeIds(raw: unknown): bigint[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('Invalid batch response: expected an array of ids');
+  }
+  return raw.map((id) => BigInt(String(id)));
+}
+
+function decodeDriverProfile(raw: unknown): DeliveryTypes.DeliveryDriverProfile {
+  const record = requireRecord(raw, 'driver profile');
   return {
     address: String(record.address),
-    deliveriesCompleted: Number(record.deliveries_completed),
-    reputationScore: Number(record.reputation_score),
-    registeredAt: Number(record.registered_at),
+    deliveriesCompleted: Number(record.deliveries_completed ?? 0),
+    reputationScore: Number(record.reputation_score ?? 0),
+    registeredAt: Number(record.registered_at ?? 0),
     kycVerified: Boolean(record.kyc_verified),
     status: String(record.status) as DeliveryTypes.DeliveryDriverProfile['status'],
   };
 }
 
-function decodeCombinedState(value: unknown): DeliveryTypes.CombinedDeliveryState {
-  if (!Array.isArray(value) || value.length !== 3) {
-    throw new TypeError('Invalid combined delivery state returned by contract');
+function decodeCombinedState(raw: unknown): DeliveryTypes.CombinedDeliveryState {
+  if (!Array.isArray(raw) || raw.length < 3) {
+    throw new Error('Invalid combined state response: expected a (delivery, escrow, synced) tuple');
   }
-  const [delivery, escrow, isSynchronized] = value;
   return {
-    delivery: decodeDelivery(delivery),
-    escrow: escrow === null || escrow === undefined ? undefined : decodeDeliveryEscrow(escrow),
-    isSynchronized: Boolean(isSynchronized),
+    delivery: decodeDelivery(raw[0]),
+    escrow: raw[1] === null || raw[1] === undefined ? undefined : (raw[1] as DeliveryTypes.DeliveryEscrowState),
+    isSynchronized: Boolean(raw[2]),
   };
 }
 
-function decodeDeliveryEscrow(value: unknown): DeliveryTypes.DeliveryEscrowState {
-  const record = value as Record<string, unknown>;
-  return {
-    deliveryId: BigInt(String(record.delivery_id)),
-    sender: String(record.sender),
-    recipient: String(record.recipient),
-    driver: String(record.driver),
-    token: String(record.token),
-    amount: BigInt(String(record.amount)),
-    status: String(record.status) as DeliveryTypes.DeliveryEscrowState['status'],
-    createdAt: Number(record.created_at),
-    expiresAt: record.expires_at == null ? undefined : Number(record.expires_at),
-    disputedBy: record.disputed_by == null ? undefined : String(record.disputed_by),
-    disputedAt: record.disputed_at == null ? undefined : Number(record.disputed_at),
-    holdbackStartedAt: record.holdback_started_at == null
-      ? undefined
-      : Number(record.holdback_started_at),
-    fleetId: record.fleet_id == null ? undefined : BigInt(String(record.fleet_id)),
-  };
-}
-
-function decodeDeliveryPage(value: unknown): DeliveryTypes.DeliveryPage {
-  const record = value as Record<string, unknown>;
-  const items = (record.items as unknown[]) ?? [];
+function decodeDeliveryPage(raw: unknown): DeliveryTypes.DeliveryPage {
+  const record = requireRecord(raw, 'delivery page');
+  const items = requireField(record, 'items', 'delivery page');
+  if (!Array.isArray(items)) {
+    throw new Error("Invalid delivery page response: field 'items' must be an array");
+  }
   return {
     items: items.map((item) => decodeDelivery(item)),
-    total: Number(record.total),
-    offset: Number(record.offset),
-    limit: Number(record.limit),
+    total: BigInt(String(record.total ?? items.length)),
   };
 }
 
-function decodeDelivery(value: unknown): DeliveryTypes.DeliveryRecord {
-  const record = value as Record<string, unknown>;
-  const metadata = record.metadata as Record<string, unknown>;
-  const cargo = metadata.cargo_description as Record<string, unknown>;
-  return {
-    deliveryId: BigInt(String(record.delivery_id)), sender: String(record.sender), recipient: String(record.recipient),
-    driver: record.driver === null ? undefined : String(record.driver), status: record.status as DeliveryTypes.DeliveryRecord['status'],
-    metadata: {
-      pickupLocation: String(metadata.origin),
-      dropoffLocation: String(metadata.destination),
-      cargoDescription: {
-        weightGrams: Number(cargo.weight_grams),
-        category: String(cargo.category) as DeliveryTypes.CargoCategory,
-        fragile: Boolean(cargo.fragile),
-      },
-      deliveryId: BigInt(String(metadata.delivery_id)),
-      createdAt: Number(metadata.created_at),
-      estimatedDelivery: Number(metadata.estimated_delivery),
-    }, createdAt: Number(record.created_at), deliveredAt: record.delivered_at === null ? undefined : Number(record.delivered_at),
-    transitStartedAt: record.transit_started_at === null ? undefined : Number(record.transit_started_at),
-  };
-}
-
-function encodeDeliveryMetadata(
-  deliveryId: bigint,
-  metadata: DeliveryTypes.DeliveryMetadata
-) {
-  const now = Math.floor(Date.now() / 1000);
+function encodeDeliveryMetadata(deliveryId: bigint, metadata: DeliveryTypes.DeliveryMetadata): ScVal {
   const cargo = metadata.cargoDescription;
+  if (!cargo) {
+    throw new Error('Delivery metadata requires cargoDescription');
+  }
   return map([
     ['delivery_id', u64(deliveryId)],
     ['origin', string(metadata.pickupLocation)],
     ['destination', string(metadata.dropoffLocation)],
-    ['cargo_description', map([
-      ['weight_grams', u32(cargo?.weightGrams ?? 1)],
-      ['category', symbol(cargo?.category ?? DeliveryTypes.CargoCategory.General)],
-      ['fragile', bool(cargo?.fragile ?? false)],
-    ])],
-    ['created_at', u64(metadata.createdAt ?? now)],
-    ['estimated_delivery', u64(metadata.estimatedDelivery ?? now + (metadata.estimatedDistance ?? 0))],
+    [
+      'cargo_description',
+      map([
+        ['weight_grams', u32(cargo.weightGrams)],
+        ['category', symbol(cargo.category)],
+        ['fragile', bool(cargo.fragile)],
+      ]),
+    ],
+    ['created_at', u64(metadata.createdAt ?? 0)],
+    ['estimated_delivery', u64(metadata.estimatedDelivery ?? 0)],
   ]);
 }

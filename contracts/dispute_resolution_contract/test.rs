@@ -4,7 +4,7 @@ use super::*;
 use shared_types::{DeliveryId, DeliveryRecord, DeliveryStatus, FaniLabError};
 use soroban_sdk::{
     contract, contractimpl,
-    testutils::{Address as _, Events, Ledger},
+    testutils::{Address as _, Deployer as _, Events, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     xdr, Address, Env, String, Symbol, TryFromVal, Val,
 };
@@ -166,6 +166,35 @@ fn setup_test() -> (
     )
 }
 
+fn bootstrap_admin(
+    client: &DisputeResolutionContractClient<'_>,
+    proposer: &Address,
+    nominee: &Address,
+) {
+    client.add_admin(proposer, nominee);
+    client.accept_admin(nominee);
+}
+
+fn approve_admin_add(
+    client: &DisputeResolutionContractClient<'_>,
+    proposer: &Address,
+    confirmer: &Address,
+    nominee: &Address,
+) {
+    client.add_admin(proposer, nominee);
+    client.add_admin(confirmer, nominee);
+}
+
+fn approve_admin_removal(
+    client: &DisputeResolutionContractClient<'_>,
+    proposer: &Address,
+    confirmer: &Address,
+    admin_to_remove: &Address,
+) {
+    client.remove_admin(proposer, admin_to_remove);
+    client.remove_admin(confirmer, admin_to_remove);
+}
+
 fn set_mock_delivery(
     env: &Env,
     delivery_contract_id: &Address,
@@ -288,30 +317,54 @@ fn test_admin_whitelist_management() {
     assert!(!dispute_client.is_admin(&new_admin));
 
     // Admin adds new_admin
-    dispute_client.add_admin(&admin, &new_admin);
+    bootstrap_admin(&dispute_client, &admin, &new_admin);
     assert!(dispute_client.is_admin(&new_admin));
 
     // Original admin steps down, leaving new_admin as the sole admin. A
     // self-removal is the sanctioned way to reduce the roster to one admin
     // (Issue #212); an admin removing a *different* admin may never leave
     // itself alone.
-    dispute_client.remove_admin(&admin, &admin);
+    approve_admin_removal(&dispute_client, &admin, &new_admin, &admin);
     assert!(!dispute_client.is_admin(&admin));
     assert!(dispute_client.is_admin(&new_admin));
 }
 
 #[test]
+fn test_admin_roster_changes_require_distinct_approvals() {
+    let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
+    let second_admin = Address::generate(&env);
+    bootstrap_admin(&dispute_client, &admin, &second_admin);
+
+    let new_admin = Address::generate(&env);
+    dispute_client.add_admin(&admin, &new_admin);
+    assert!(!dispute_client.is_admin(&new_admin));
+    let duplicate_approval = dispute_client.try_add_admin(&admin, &new_admin);
+    match duplicate_approval {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        other => panic!("expected duplicate-approver rejection, got {other:?}"),
+    }
+    assert!(!dispute_client.is_admin(&new_admin));
+    dispute_client.add_admin(&second_admin, &new_admin);
+    assert!(dispute_client.is_admin(&new_admin));
+
+    dispute_client.remove_admin(&admin, &new_admin);
+    assert!(dispute_client.is_admin(&new_admin));
+    dispute_client.remove_admin(&second_admin, &new_admin);
+    assert!(!dispute_client.is_admin(&new_admin));
+}
+
+#[test]
 #[should_panic(expected = "HostError: Error(Contract, #5)")] // FaniLabError::InvalidState
 fn test_admin_cannot_consolidate_roster_to_self() {
-    // Issue #212: an admin must not be able to reduce the roster to only
-    // itself by removing the others.
+    // Repeating a removal proposal from the same admin cannot count as a
+    // second signature.
     let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
 
     let admin2 = Address::generate(&env);
-    dispute_client.add_admin(&admin, &admin2);
+    bootstrap_admin(&dispute_client, &admin, &admin2);
 
-    // `admin` removing `admin2` would leave `admin` as the sole admin — the
-    // self-service consolidation this guard blocks.
+    // `admin` cannot both propose and approve removing admin2.
+    dispute_client.remove_admin(&admin, &admin2);
     dispute_client.remove_admin(&admin, &admin2);
 }
 
@@ -323,11 +376,11 @@ fn test_admin_removal_still_works_while_another_admin_remains() {
 
     let admin2 = Address::generate(&env);
     let admin3 = Address::generate(&env);
-    dispute_client.add_admin(&admin, &admin2);
-    dispute_client.add_admin(&admin, &admin3);
+    bootstrap_admin(&dispute_client, &admin, &admin2);
+    approve_admin_add(&dispute_client, &admin, &admin2, &admin3);
 
     // Roster is [admin, admin2, admin3]; removing admin3 leaves two admins.
-    dispute_client.remove_admin(&admin, &admin3);
+    approve_admin_removal(&dispute_client, &admin, &admin2, &admin3);
     assert!(!dispute_client.is_admin(&admin3));
     assert_eq!(dispute_client.list_admins().len(), 2);
 }
@@ -348,12 +401,42 @@ fn test_remove_admin_allowed_when_multiple_admins_remain() {
     let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
 
     let second_admin = Address::generate(&env);
-    dispute_client.add_admin(&admin, &second_admin);
+    bootstrap_admin(&dispute_client, &admin, &second_admin);
 
     // With two admins present, removing one must still succeed.
-    dispute_client.remove_admin(&admin, &admin);
+    approve_admin_removal(&dispute_client, &admin, &second_admin, &admin);
     assert!(!dispute_client.is_admin(&admin));
     assert!(dispute_client.is_admin(&second_admin));
+}
+
+/// Removing an address that is not on the roster must be rejected: the
+/// filter would remove nothing, rewrite the unchanged list, and publish a
+/// misleading `admin_removed` event for a removal that never happened.
+#[test]
+fn test_remove_nonexistent_admin_rejected() {
+    let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
+
+    let second_admin = Address::generate(&env);
+    dispute_client.add_admin(&admin, &second_admin);
+    assert_eq!(dispute_client.list_admins().len(), 2);
+
+    let stranger = Address::generate(&env);
+    let result = dispute_client.try_remove_admin(&admin, &stranger);
+    match result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        other => panic!("expected InvalidState when removing a non-admin, got {other:?}"),
+    }
+
+    // The roster and flags are untouched...
+    assert_eq!(dispute_client.list_admins().len(), 2);
+    assert!(dispute_client.is_admin(&admin));
+    assert!(dispute_client.is_admin(&second_admin));
+    assert!(!dispute_client.is_admin(&stranger));
+
+    // ...and no `admin_removed` event was published: the harness only
+    // surfaces events from the most recent invocation (the failed
+    // `try_remove_admin`), whose events were rolled back with it.
+    assert_eq!(env.events().all().events().len(), 0);
 }
 
 #[test]
@@ -374,9 +457,11 @@ fn test_add_admin_rejected_at_max_admins() {
     let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
 
     // init seeds one admin; add MAX_ADMINS - 1 more to reach the cap exactly.
-    for _ in 1..MAX_ADMINS {
+    let second_admin = Address::generate(&env);
+    bootstrap_admin(&dispute_client, &admin, &second_admin);
+    for _ in 2..MAX_ADMINS {
         let new_admin = Address::generate(&env);
-        dispute_client.add_admin(&admin, &new_admin);
+        approve_admin_add(&dispute_client, &admin, &second_admin, &new_admin);
     }
     assert_eq!(dispute_client.list_admins().len(), MAX_ADMINS);
 
@@ -638,6 +723,53 @@ fn test_resolve_dispute_refund_sender_by_admin() {
     // Verify mock escrow status updated to Refunded
     let escrow = MockEscrowContractClient::new(&env, &escrow_id).get_escrow(&4);
     assert_eq!(escrow.status, shared_types::EscrowStatus::Refunded);
+}
+
+#[test]
+fn test_high_value_dispute_requires_two_distinct_mediators() {
+    let (env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+    let second_admin = Address::generate(&env);
+    bootstrap_admin(&dispute_client, &admin, &second_admin);
+
+    let mut delivery_record = create_mock_delivery_record(
+        &env,
+        did(40),
+        sender.clone(),
+        recipient.clone(),
+        DeliveryStatus::Active,
+        None,
+    );
+    delivery_record.driver = Some(driver.clone());
+    set_mock_delivery(&env, &delivery_id, did(40), &delivery_record);
+
+    let mut escrow_record = create_mock_escrow_record(
+        sender.clone(),
+        recipient,
+        driver,
+        Address::generate(&env),
+        shared_types::EscrowStatus::Paused,
+    );
+    escrow_record.amount = HIGH_VALUE_DISPUTE_THRESHOLD;
+    set_mock_escrow(&env, &escrow_id, 40, &escrow_record);
+    dispute_client.raise_dispute(&sender, &did(40));
+
+    dispute_client.resolve_dispute_refund_sender(&admin, &did(40));
+    assert_eq!(
+        dispute_client.get_dispute(&did(40)).status,
+        DisputeStatus::Open
+    );
+    dispute_client.resolve_dispute_refund_sender(&admin, &did(40));
+    assert_eq!(
+        dispute_client.get_dispute(&did(40)).status,
+        DisputeStatus::Open
+    );
+
+    dispute_client.resolve_dispute_refund_sender(&second_admin, &did(40));
+    assert_eq!(
+        dispute_client.get_dispute(&did(40)).status,
+        DisputeStatus::ResolvedRefund
+    );
 }
 
 #[test]
@@ -1709,6 +1841,55 @@ fn test_init_with_minimum_dispute_time_limit() {
     assert_eq!(limit, 86400);
 }
 
+#[test]
+fn test_dispute_window_limits_enforce_one_year_maximum() {
+    let (env, admin, _, _, _, delivery, escrow, dispute_client) = setup_test();
+    dispute_client.update_dispute_time_limit(&admin, &MAX_DISPUTE_WINDOW);
+    dispute_client.set_dispute_resolution_limit(&admin, &MAX_DISPUTE_WINDOW);
+    assert_eq!(dispute_client.get_dispute_time_limit(), MAX_DISPUTE_WINDOW);
+    assert_eq!(
+        dispute_client.get_dispute_resolution_limit(),
+        MAX_DISPUTE_WINDOW
+    );
+
+    let over_limit = MAX_DISPUTE_WINDOW + 1;
+    let time_result = dispute_client.try_update_dispute_time_limit(&admin, &over_limit);
+    assert!(time_result.is_err());
+    let resolution_result = dispute_client.try_set_dispute_resolution_limit(&admin, &over_limit);
+    assert!(resolution_result.is_err());
+
+    assert_eq!(dispute_client.get_dispute_time_limit(), MAX_DISPUTE_WINDOW);
+    assert_eq!(
+        dispute_client.get_dispute_resolution_limit(),
+        MAX_DISPUTE_WINDOW
+    );
+
+    let invalid_contract = env.register(DisputeResolutionContract, ());
+    let invalid_client = DisputeResolutionContractClient::new(&env, &invalid_contract);
+    let init_result = invalid_client.try_init(
+        &admin,
+        &delivery,
+        &escrow,
+        &(MAX_DISPUTE_WINDOW + 1),
+        &MAX_DISPUTE_WINDOW,
+    );
+    match init_result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        other => panic!("expected InvalidState for an over-limit init value, got {other:?}"),
+    }
+    let resolution_init_result = invalid_client.try_init(
+        &admin,
+        &delivery,
+        &escrow,
+        &MAX_DISPUTE_WINDOW,
+        &(MAX_DISPUTE_WINDOW + 1),
+    );
+    match resolution_init_result {
+        Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+        other => panic!("expected InvalidState for an over-limit resolution value, got {other:?}"),
+    }
+}
+
 // ── SPLIT RESOLUTION PRECONDITION (Issue #22) ────────────────────────────────
 
 #[test]
@@ -1817,7 +1998,7 @@ fn test_list_admins_after_adding_admin() {
         setup_test();
 
     let new_admin = Address::generate(&env);
-    dispute_client.add_admin(&admin, &new_admin);
+    bootstrap_admin(&dispute_client, &admin, &new_admin);
 
     let admins = dispute_client.list_admins();
     assert_eq!(admins.len(), 2);
@@ -1831,10 +2012,10 @@ fn test_list_admins_after_removing_admin() {
         setup_test();
 
     let new_admin = Address::generate(&env);
-    dispute_client.add_admin(&admin, &new_admin);
+    bootstrap_admin(&dispute_client, &admin, &new_admin);
     // `new_admin` steps down; reducing the roster to a single admin is only
     // permitted via self-removal (Issue #212).
-    dispute_client.remove_admin(&new_admin, &new_admin);
+    approve_admin_removal(&dispute_client, &new_admin, &admin, &new_admin);
 
     let admins = dispute_client.list_admins();
     assert_eq!(admins.len(), 1);
@@ -1850,14 +2031,14 @@ fn test_list_admins_after_multiple_additions_and_removals() {
     let admin3 = Address::generate(&env);
     let admin4 = Address::generate(&env);
 
-    dispute_client.add_admin(&admin, &admin2);
-    dispute_client.add_admin(&admin2, &admin3);
-    dispute_client.add_admin(&admin3, &admin4);
+    bootstrap_admin(&dispute_client, &admin, &admin2);
+    approve_admin_add(&dispute_client, &admin, &admin2, &admin3);
+    approve_admin_add(&dispute_client, &admin2, &admin3, &admin4);
 
     let admins = dispute_client.list_admins();
     assert_eq!(admins.len(), 4);
 
-    dispute_client.remove_admin(&admin2, &admin3);
+    approve_admin_removal(&dispute_client, &admin2, &admin4, &admin3);
     let admins = dispute_client.list_admins();
     assert_eq!(admins.len(), 3);
 }
@@ -2142,6 +2323,10 @@ fn test_set_delivery_contract_by_admin() {
 
     let new_delivery = Address::generate(&env);
     dispute_client.set_delivery_contract(&admin, &new_delivery);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    dispute_client.confirm_delivery_contract();
 
     assert_eq!(dispute_client.get_delivery_contract(), new_delivery);
 }
@@ -2169,6 +2354,10 @@ fn test_set_escrow_contract_by_admin() {
 
     let new_escrow = Address::generate(&env);
     dispute_client.set_escrow_contract(&admin, &new_escrow);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    dispute_client.confirm_escrow_contract();
 
     assert_eq!(dispute_client.get_escrow_contract(), new_escrow);
 }
@@ -2194,14 +2383,22 @@ fn test_peer_setters_accept_added_admin() {
     let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
 
     let second_admin = Address::generate(&env);
-    dispute_client.add_admin(&admin, &second_admin);
+    bootstrap_admin(&dispute_client, &admin, &second_admin);
 
     let new_delivery = Address::generate(&env);
     dispute_client.set_delivery_contract(&second_admin, &new_delivery);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    dispute_client.confirm_delivery_contract();
     assert_eq!(dispute_client.get_delivery_contract(), new_delivery);
 
     let new_escrow = Address::generate(&env);
     dispute_client.set_escrow_contract(&second_admin, &new_escrow);
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+    dispute_client.confirm_escrow_contract();
     assert_eq!(dispute_client.get_escrow_contract(), new_escrow);
 }
 
@@ -2222,14 +2419,71 @@ fn test_peer_setters_publish_events() {
     dispute_client.init(&admin, &delivery_id, &escrow_id, &86400, &604800);
 
     dispute_client.set_delivery_contract(&admin, &Address::generate(&env));
+
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+
+    dispute_client.confirm_delivery_contract();
     let (topics, _) = last_event(&env);
     let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
     assert_eq!(topic0, Symbol::new(&env, "delivery_contract_set"));
 
     dispute_client.set_escrow_contract(&admin, &Address::generate(&env));
+
+    env.ledger().set_timestamp(
+        env.ledger().timestamp() + shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS,
+    );
+
+    dispute_client.confirm_escrow_contract();
     let (topics, _) = last_event(&env);
     let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
     assert_eq!(topic0, Symbol::new(&env, "escrow_contract_set"));
+}
+
+#[test]
+fn test_peer_pointer_setters_extend_instance_ttl() {
+    let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
+    let dispute_id = dispute_client.address.clone();
+
+    for setter in 0..3 {
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number += ttl::LEDGER_TTL_EXTEND_TO - 10;
+        });
+        let new_address = Address::generate(&env);
+        match setter {
+            0 => dispute_client.set_delivery_contract(&admin, &new_address),
+            1 => dispute_client.set_escrow_contract(&admin, &new_address),
+            _ => dispute_client.set_identity_reputation_contract(&admin, &new_address),
+        }
+        let remaining_ttl = env.deployer().get_contract_instance_ttl(&dispute_id);
+        assert!(
+            remaining_ttl >= ttl::LEDGER_TTL_THRESHOLD,
+            "peer pointer setter {setter} must extend instance TTL (got {remaining_ttl})"
+        );
+    }
+}
+
+#[test]
+fn test_reputation_config_setters_extend_instance_ttl() {
+    let (env, admin, _, _, _, _, _, dispute_client) = setup_test();
+    let dispute_id = dispute_client.address.clone();
+
+    for setter in 0..3 {
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number += ttl::LEDGER_TTL_EXTEND_TO - 10;
+        });
+        match setter {
+            0 => dispute_client.set_dispute_reputation_penalty(&admin, &11),
+            1 => dispute_client.set_dispute_reputation_reward(&admin, &6),
+            _ => dispute_client.set_dispute_split_penalty(&admin, &6),
+        }
+        let remaining_ttl = env.deployer().get_contract_instance_ttl(&dispute_id);
+        assert!(
+            remaining_ttl >= ttl::LEDGER_TTL_THRESHOLD,
+            "reputation config setter {setter} must extend instance TTL (got {remaining_ttl})"
+        );
+    }
 }
 
 /// Issue #447: Integration tests proving delivery record correctly reaches
@@ -2312,3 +2566,258 @@ fn test_dispute_resolution_transitions_delivery_to_resolved_across_all_paths() {
     assert_eq!(delivery3.status, DeliveryStatus::Resolved);
 }
 
+// ── Issue #312 — has_dispute / get_dispute_count query coverage ──────────────
+
+/// Helper: create the mock delivery + escrow records `raise_dispute` requires
+/// (Active delivery, Locked escrow) and raise the dispute for `delivery_id`.
+fn raise_mock_dispute(
+    sender: &Address,
+    recipient: &Address,
+    driver: &Address,
+    delivery_contract: &Address,
+    escrow_contract: &Address,
+    dispute_client: &DisputeResolutionContractClient,
+    delivery_id: DeliveryId,
+) {
+    let env = &dispute_client.env;
+    let mut delivery_record = create_mock_delivery_record(
+        env,
+        delivery_id,
+        sender.clone(),
+        recipient.clone(),
+        DeliveryStatus::Active,
+        None,
+    );
+    // `resolve_dispute_refund_sender` requires an assigned driver
+    // (ProviderNotFound otherwise), so attach one up front.
+    delivery_record.driver = Some(driver.clone());
+    set_mock_delivery(env, delivery_contract, delivery_id, &delivery_record);
+    let escrow_record = create_mock_escrow_record(
+        sender.clone(),
+        recipient.clone(),
+        driver.clone(),
+        Address::generate(env),
+        shared_types::EscrowStatus::Locked,
+    );
+    set_mock_escrow(env, escrow_contract, u64::from(delivery_id), &escrow_record);
+    dispute_client.raise_dispute(sender, &delivery_id);
+}
+
+/// Issue #312: `has_dispute` must report existence without panicking — false
+/// for an unknown ID, true once raised, and still true after resolution
+/// (presence, not openness).
+#[test]
+fn test_has_dispute_reflects_dispute_existence() {
+    let (_env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    // Unknown delivery: returns false without panicking.
+    assert!(!dispute_client.has_dispute(&did(1)));
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    assert!(dispute_client.has_dispute(&did(1)));
+    // A different, never-raised ID still reports false.
+    assert!(!dispute_client.has_dispute(&did(2)));
+
+    // Existence is independent of status: a resolved dispute still exists.
+    dispute_client.resolve_dispute_refund_sender(&admin, &did(1));
+    assert!(dispute_client.has_dispute(&did(1)));
+}
+
+/// Issue #312: `get_dispute_count` starts at zero and increments once per
+/// raised dispute; resolving a dispute does not decrement the count (it is
+/// monotonically increasing).
+#[test]
+fn test_get_dispute_count_increments_for_each_raised_dispute() {
+    let (_env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    assert_eq!(dispute_client.get_dispute_count(), 0);
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    assert_eq!(dispute_client.get_dispute_count(), 1);
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(2),
+    );
+    assert_eq!(dispute_client.get_dispute_count(), 2);
+    assert!(dispute_client.has_dispute(&did(1)));
+    assert!(dispute_client.has_dispute(&did(2)));
+
+    // Resolution does not shrink the "ever recorded" counter.
+    dispute_client.resolve_dispute_refund_sender(&admin, &did(1));
+    assert_eq!(dispute_client.get_dispute_count(), 2);
+}
+
+// ── Issue #473 — sender_share_bps endpoint validation ────────────────────────
+
+/// A split must be a genuine split: 0% duplicates `resolve_dispute_pay_driver`
+/// and 100% duplicates `resolve_dispute_refund_sender`, yet routing either
+/// through split would still apply the split reputation penalty to the driver.
+/// Both endpoints (and anything above 10000) must be rejected with
+/// `InvalidState` before any state mutation, while a genuine split still works.
+#[test]
+fn test_split_funds_rejects_sender_share_endpoints() {
+    let (_env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+
+    for &bps in &[0u32, 10000, 10001] {
+        let result = dispute_client.try_resolve_dispute_split_funds(&admin, &did(1), &bps);
+        match result {
+            Err(Ok(err)) => assert_eq!(err, FaniLabError::InvalidState.into()),
+            other => panic!("expected InvalidState for sender_share_bps={bps}, got {other:?}"),
+        }
+        // Rejected before any state mutation: the dispute is still Open.
+        assert_eq!(
+            dispute_client.get_dispute(&did(1)).status,
+            DisputeStatus::Open
+        );
+    }
+
+    // A genuine split within the exclusive range still succeeds.
+    dispute_client.resolve_dispute_split_funds(&admin, &did(1), &6000);
+    assert_eq!(
+        dispute_client.get_dispute(&did(1)).status,
+        DisputeStatus::Split
+    );
+}
+
+// ── Issues #959 & #963: dispute event compatibility fixtures ─────────────────
+//
+// Each test below exercises the real contract emission path with
+// deterministic inputs, asserts the decoded `Val` shape directly, and prints
+// the emitted event's topics and data as base64 Stellar XDR for capture into
+// `sdk/typescript/fixtures/events/*.json`. See that directory's README for
+// the full regeneration procedure.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #959 — `raise_dispute` emits `dispute_raised` with topics
+/// `("dispute_raised", delivery_id)` and data
+/// `shared_types::DisputeRaisedEvent { delivery_id, caller }`.
+#[test]
+fn fixture_dispute_raised_event_xdr() {
+    let (env, _admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    assert_eq!(
+        dispute_client.get_dispute(&did(1)).status,
+        DisputeStatus::Open
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 2);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "dispute_raised"));
+    let topic1: DeliveryId = DeliveryId::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+    assert_eq!(topic1, did(1));
+    let decoded = DisputeRaisedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.caller, sender);
+
+    print_event_fixture_xdr(&env, "dispute_raised.json");
+}
+
+/// Issue #963 — `resolve_dispute_pay_driver` emits `dispute_resolved_payout`
+/// with topics `("dispute_resolved_payout", delivery_id)` and data
+/// `shared_types::DisputeResolvedPayoutEvent { delivery_id, caller }`.
+#[test]
+fn fixture_dispute_resolved_payout_event_xdr() {
+    let (env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    dispute_client.resolve_dispute_pay_driver(&admin, &did(1));
+    assert_eq!(
+        dispute_client.get_dispute(&did(1)).status,
+        DisputeStatus::ResolvedPayout
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 2);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "dispute_resolved_payout"));
+    let topic1: DeliveryId = DeliveryId::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+    assert_eq!(topic1, did(1));
+    let decoded = DisputeResolvedPayoutEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.caller, admin);
+
+    print_event_fixture_xdr(&env, "dispute_resolved_payout.json");
+}

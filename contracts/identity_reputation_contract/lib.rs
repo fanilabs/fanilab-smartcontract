@@ -3,8 +3,8 @@
 use shared_types::{
     events, is_admin, ttl, DriverProfile, DriverRegisteredEvent, DriverReinstatedEvent,
     DriverStatus, DriverSuspendedEvent, FaniLabError, KycStatusUpdatedEvent,
-    ReputationAwardedEvent, ReputationDecreasedEvent, ReputationIncreasedEvent, StorageKey,
-    UserProfile, UserRegisteredEvent,
+    PendingPeerContractChange, ReputationAwardedEvent, ReputationDecreasedEvent,
+    ReputationIncreasedEvent, StorageKey, UserProfile, UserRegisteredEvent,
 };
 use soroban_sdk::{contract, contractimpl, contracttype, panic_with_error, Address, Env};
 
@@ -23,6 +23,7 @@ pub enum DataKey {
     DriverProfile(Address),
     AuthorizedContract(Address),
     DeliveryContract,
+    PendingDeliveryContract,
     DisputeContract,
     EscrowContract,
     ReputationConfig,
@@ -76,6 +77,19 @@ fn require_escrow_not_paused(env: &Env) {
     );
     if paused {
         panic_with_error!(env, FaniLabError::ProtocolPaused);
+    }
+}
+
+/// A suspended driver's profile is frozen for audit purposes: the reputation
+/// minting entry points (`increase_reputation`, `award_reputation`) must
+/// reject updates while `DriverStatus::Suspended` is set.  Penalties
+/// (`decrease_reputation`) deliberately do **not** use this gate — disciplinary
+/// action, e.g. a dispute ruling against the driver, must still land while the
+/// driver is suspended, otherwise suspension would shield wrongdoers from
+/// punishment.
+fn require_driver_not_suspended(env: &Env, profile: &DriverProfile) {
+    if profile.status == DriverStatus::Suspended {
+        panic_with_error!(env, FaniLabError::InvalidState);
     }
 }
 
@@ -196,13 +210,58 @@ impl IdentityReputationContract {
         if !is_admin(&env, &admin) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
+        let activates_at = env
+            .ledger()
+            .timestamp()
+            .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+        env.storage().instance().set(
+            &DataKey::PendingDeliveryContract,
+            &PendingPeerContractChange {
+                address: delivery_contract.clone(),
+                proposed_by: admin.clone(),
+                activates_at,
+            },
+        );
+        env.storage().instance().extend_ttl(
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "delivery_contract_change_proposed"),),
+            (admin, delivery_contract, activates_at),
+        );
+    }
+
+    #[allow(deprecated)]
+    pub fn confirm_delivery_contract(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
+            .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, FaniLabError::ContractChangeTimelockNotElapsed);
+        }
         env.storage()
             .instance()
-            .set(&DataKey::DeliveryContract, &delivery_contract);
+            .set(&DataKey::DeliveryContract, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingDeliveryContract);
+        env.storage().instance().extend_ttl(
+            ttl::LEDGER_TTL_THRESHOLD,
+            ttl::LEDGER_TTL_EXTEND_TO,
+        );
         env.events().publish(
             (events::delivery_contract_updated(&env),),
-            (admin, delivery_contract),
+            (pending.proposed_by, pending.address),
         );
+    }
+
+    pub fn get_pending_delivery_contract(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingDeliveryContract)
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -252,12 +311,21 @@ impl IdentityReputationContract {
             .is_some()
     }
 
+    /// Register a new driver profile, or return the existing one.
+    ///
+    /// Idempotent by design, mirroring `register_user`: when a profile already
+    /// exists for `driver` it is returned unchanged (no event, no state
+    /// mutation). This preserves the suspension invariant — a suspended driver
+    /// cannot reset their score by re-registering, because re-registration is a
+    /// no-op — while removing the `AlreadyInitialized` panic that forced
+    /// cross-contract callers (e.g. `fleet_management_contract::register_fleet`)
+    /// to defend with their own `has_driver_profile` pre-checks.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
-    pub fn register_driver(env: Env, driver: Address) {
+    pub fn register_driver(env: Env, driver: Address) -> DriverProfile {
         driver.require_auth();
         let key = DataKey::DriverProfile(driver.clone());
-        if env.storage().persistent().has(&key) {
-            panic_with_error!(&env, FaniLabError::AlreadyInitialized);
+        if let Some(existing) = env.storage().persistent().get::<_, DriverProfile>(&key) {
+            return existing;
         }
 
         let profile = DriverProfile {
@@ -284,6 +352,8 @@ impl IdentityReputationContract {
                 starting_score: profile.reputation_score,
             },
         );
+
+        profile
     }
 
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
@@ -377,6 +447,10 @@ impl IdentityReputationContract {
         );
     }
 
+    /// Credit a driver for a completed delivery.
+    ///
+    /// Rejected with `InvalidState` while the driver is suspended — a frozen
+    /// profile must not gain reputation until `reinstate_driver` restores it.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn increase_reputation(
         env: Env,
@@ -386,7 +460,11 @@ impl IdentityReputationContract {
         weight_grams: u32,
         fragile: bool,
     ) {
-        require_escrow_not_paused(&env);
+        let delivery_contract = Self::get_delivery_contract(env.clone());
+        let dispute_contract = Self::get_dispute_contract(env.clone());
+        if caller != delivery_contract && caller != dispute_contract {
+            require_escrow_not_paused(&env);
+        }
         if !Self::is_authorized_contract(env.clone(), caller.clone()) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
@@ -398,6 +476,8 @@ impl IdentityReputationContract {
             .persistent()
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::ProviderNotFound));
+
+        require_driver_not_suspended(&env, &profile);
 
         let config = Self::get_reputation_config(env.clone());
 
@@ -419,7 +499,10 @@ impl IdentityReputationContract {
             points = points.saturating_add(config.fragile_points);
         }
 
-        profile.reputation_score = reputation_up(profile.reputation_score, points);
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_up(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
         profile.deliveries_completed += 1;
 
         env.storage().persistent().set(&key, &profile);
@@ -429,19 +512,36 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_increased(&env),),
             ReputationIncreasedEvent {
                 driver,
                 delivery_id,
                 points,
+                applied_delta,
+                previous_score,
+                new_score,
             },
         );
     }
 
+    /// Penalize a driver by `points` (e.g. after an adverse dispute ruling).
+    ///
+    /// Deliberately **not** gated on driver suspension: penalties must still
+    /// land while a driver is suspended, otherwise suspension would shield
+    /// wrongdoers from punishment. Only the reputation-minting entry points
+    /// (`increase_reputation`, `award_reputation`) freeze on suspension.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn decrease_reputation(env: Env, caller: Address, driver: Address, points: u32) {
-        require_escrow_not_paused(&env);
+        let delivery_contract = Self::get_delivery_contract(env.clone());
+        let dispute_contract = Self::get_dispute_contract(env.clone());
+        if caller != delivery_contract && caller != dispute_contract {
+            require_escrow_not_paused(&env);
+        }
         if !Self::is_authorized_contract(env.clone(), caller.clone()) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
@@ -454,7 +554,10 @@ impl IdentityReputationContract {
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::ProviderNotFound));
 
-        profile.reputation_score = reputation_down(profile.reputation_score, points);
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_down(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
 
         env.storage().persistent().set(&key, &profile);
         env.storage().persistent().extend_ttl(
@@ -463,9 +566,19 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_decreased(&env),),
-            ReputationDecreasedEvent { driver, points },
+            ReputationDecreasedEvent {
+                driver,
+                points,
+                applied_delta,
+                previous_score,
+                new_score,
+            },
         );
     }
 
@@ -476,9 +589,16 @@ impl IdentityReputationContract {
     /// dispute ruling in the driver's favour is not a delivery completion, and
     /// counting it as one would double-count if the delivery is later confirmed.
     /// The resulting score is still capped at `MAX_REPUTATION`.
+    ///
+    /// Rejected with `InvalidState` while the driver is suspended — a frozen
+    /// profile must not gain reputation until `reinstate_driver` restores it.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional; tracked in SOROBAN_SDK_27_MIGRATION.md#event-system-migration (Issue #114)
     pub fn award_reputation(env: Env, caller: Address, driver: Address, points: u32) {
-        require_escrow_not_paused(&env);
+        let delivery_contract = Self::get_delivery_contract(env.clone());
+        let dispute_contract = Self::get_dispute_contract(env.clone());
+        if caller != delivery_contract && caller != dispute_contract {
+            require_escrow_not_paused(&env);
+        }
         if !Self::is_authorized_contract(env.clone(), caller.clone()) {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
@@ -491,7 +611,12 @@ impl IdentityReputationContract {
             .get(&key)
             .unwrap_or_else(|| panic_with_error!(&env, FaniLabError::ProviderNotFound));
 
-        profile.reputation_score = reputation_up(profile.reputation_score, points);
+        require_driver_not_suspended(&env, &profile);
+
+        let previous_score = profile.reputation_score;
+        let new_score = reputation_up(previous_score, points);
+        let applied_delta = new_score as i64 - previous_score as i64;
+        profile.reputation_score = new_score;
 
         env.storage().persistent().set(&key, &profile);
         env.storage().persistent().extend_ttl(
@@ -500,9 +625,19 @@ impl IdentityReputationContract {
             ttl::LEDGER_TTL_EXTEND_TO,
         );
 
+        // Event compatibility: `points` remains the requested adjustment, while
+        // `applied_delta`, `previous_score` and `new_score` expose the clamped
+        // result. Consumers can derive scores from events and stay consistent
+        // with contract state: previous_score + applied_delta == new_score.
         env.events().publish(
             (events::reputation_awarded(&env),),
-            ReputationAwardedEvent { driver, points },
+            ReputationAwardedEvent {
+                driver,
+                points,
+                applied_delta,
+                previous_score,
+                new_score,
+            },
         );
     }
 
@@ -530,17 +665,21 @@ impl IdentityReputationContract {
     /// Sets `DriverProfile.status` to `DriverStatus::Suspended`.  The profile
     /// record is preserved — history (reputation, deliveries, KYC) is never
     /// erased.  This prevents a suspended driver from calling `register_driver`
-    /// again to reset their score, since that function panics when a profile
-    /// already exists.
+    /// again to reset their score, since that function is idempotent and
+    /// returns the existing profile unchanged.
     ///
-    /// Gating `assign_driver` on suspension status is a follow-up task in
-    /// `delivery_contract`.
+    /// Reputation minting (`increase_reputation`, `award_reputation`) is
+    /// rejected with `InvalidState` while the driver is suspended; penalties
+    /// (`decrease_reputation`) still apply.  Gating `assign_driver` on
+    /// suspension status lives in `delivery_contract`.
     ///
-    /// **Authorization:** Admin only.
+    /// **Authorization:** Admin or an authorized contract.
     #[allow(deprecated)] // events().publish() is deprecated in SDK 27.0.0 but still functional
-    pub fn suspend_driver(env: Env, admin: Address, driver: Address) {
-        admin.require_auth();
-        if !is_admin(&env, &admin) {
+    pub fn suspend_driver(env: Env, caller: Address, driver: Address) {
+        caller.require_auth();
+        if !is_admin(&env, &caller)
+            && !Self::is_authorized_contract(env.clone(), caller.clone())
+        {
             panic_with_error!(&env, FaniLabError::Unauthorized);
         }
 
@@ -567,7 +706,7 @@ impl IdentityReputationContract {
             (events::driver_suspended(&env),),
             DriverSuspendedEvent {
                 driver,
-                admin,
+                admin: caller,
             },
         );
     }

@@ -3,7 +3,7 @@ import * as path from 'path';
 import { scValToNative, xdr } from '@stellar/stellar-sdk';
 
 /**
- * Issues #943-#946 — event compatibility fixtures.
+ * Issues #943-#946, #956, #957, #959, #963 — event compatibility fixtures.
  *
  * Each fixture in `sdk/typescript/fixtures/events/*.json` is a reproducible
  * wire-format example for one on-chain event, produced by a matching Rust
@@ -33,7 +33,7 @@ interface EventFixture {
   generated: boolean;
   topicsXdrBase64: string[] | null;
   dataXdrBase64: string | null;
-  expectedDecoded: { topics: string[]; data: unknown; note?: string };
+  expectedDecoded: { topics: unknown[]; data: unknown; note?: string };
   regenerate: string;
 }
 

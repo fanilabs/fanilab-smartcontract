@@ -2713,3 +2713,111 @@ fn test_split_funds_rejects_sender_share_endpoints() {
         DisputeStatus::Split
     );
 }
+
+// ── Issues #959 & #963: dispute event compatibility fixtures ─────────────────
+//
+// Each test below exercises the real contract emission path with
+// deterministic inputs, asserts the decoded `Val` shape directly, and prints
+// the emitted event's topics and data as base64 Stellar XDR for capture into
+// `sdk/typescript/fixtures/events/*.json`. See that directory's README for
+// the full regeneration procedure.
+
+/// Prints the most recently emitted event's topics and data as base64 XDR,
+/// delimited by machine-parseable markers, for capture into an SDK fixture.
+/// Mirrors `delivery_contract/test.rs`'s identically-named helper.
+fn print_event_fixture_xdr(env: &Env, fixture_file: &str) {
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let events = env.events().all();
+    let raw = events.events().last().expect("no events emitted").clone();
+    let xdr::ContractEventBody::V0(body) = &raw.body;
+    let topics_b64: std::vec::Vec<std::string::String> = body
+        .topics
+        .iter()
+        .map(|t| {
+            t.to_xdr_base64(Limits::none())
+                .expect("topic XDR encoding failed")
+        })
+        .collect();
+    let data_b64 = body
+        .data
+        .to_xdr_base64(Limits::none())
+        .expect("data XDR encoding failed");
+    std::println!("FIXTURE_JSON_BEGIN");
+    std::println!("{{");
+    std::println!("  \"fixture_file\": \"{}\",", fixture_file);
+    std::println!("  \"topicsXdrBase64\": {:?},", topics_b64);
+    std::println!("  \"dataXdrBase64\": \"{}\"", data_b64);
+    std::println!("}}");
+    std::println!("FIXTURE_JSON_END");
+}
+
+/// Issue #959 — `raise_dispute` emits `dispute_raised` with topics
+/// `("dispute_raised", delivery_id)` and data
+/// `shared_types::DisputeRaisedEvent { delivery_id, caller }`.
+#[test]
+fn fixture_dispute_raised_event_xdr() {
+    let (env, _admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    assert_eq!(
+        dispute_client.get_dispute(&did(1)).status,
+        DisputeStatus::Open
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 2);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "dispute_raised"));
+    let topic1: DeliveryId = DeliveryId::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+    assert_eq!(topic1, did(1));
+    let decoded = DisputeRaisedEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.caller, sender);
+
+    print_event_fixture_xdr(&env, "dispute_raised.json");
+}
+
+/// Issue #963 — `resolve_dispute_pay_driver` emits `dispute_resolved_payout`
+/// with topics `("dispute_resolved_payout", delivery_id)` and data
+/// `shared_types::DisputeResolvedPayoutEvent { delivery_id, caller }`.
+#[test]
+fn fixture_dispute_resolved_payout_event_xdr() {
+    let (env, admin, sender, recipient, driver, delivery_id, escrow_id, dispute_client) =
+        setup_test();
+
+    raise_mock_dispute(
+        &sender,
+        &recipient,
+        &driver,
+        &delivery_id,
+        &escrow_id,
+        &dispute_client,
+        did(1),
+    );
+    dispute_client.resolve_dispute_pay_driver(&admin, &did(1));
+    assert_eq!(
+        dispute_client.get_dispute(&did(1)).status,
+        DisputeStatus::ResolvedPayout
+    );
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 2);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "dispute_resolved_payout"));
+    let topic1: DeliveryId = DeliveryId::try_from_val(&env, &topics.get(1).unwrap()).unwrap();
+    assert_eq!(topic1, did(1));
+    let decoded = DisputeResolvedPayoutEvent::try_from_val(&env, &data).unwrap();
+    assert_eq!(decoded.delivery_id, 1);
+    assert_eq!(decoded.caller, admin);
+
+    print_event_fixture_xdr(&env, "dispute_resolved_payout.json");
+}

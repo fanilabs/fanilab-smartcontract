@@ -1739,3 +1739,106 @@ fn fixture_reputation_increased_event_xdr() {
 
     print_event_fixture_xdr(&env, "reputation_increased.json");
 }
+
+/// Issue #964 — `register_driver` emits `driver_registered` as
+/// `shared_types::DriverRegisteredEvent { driver, kyc_verified, starting_score }`.
+/// Deterministic inputs: a freshly generated driver address → kyc_verified=false,
+/// starting_score=50 (INITIAL_REPUTATION_SCORE).
+#[test]
+fn fixture_driver_registered_event_xdr() {
+    let (env, _, client, _, _) = setup();
+    let driver = Address::generate(&env);
+
+    client.register_driver(&driver);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "driver_registered"));
+    let decoded: DriverRegisteredEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert!(!decoded.kyc_verified);
+    assert_eq!(decoded.starting_score, INITIAL_REPUTATION_SCORE);
+
+    print_event_fixture_xdr(&env, "driver_registered.json");
+}
+
+/// Issue #965 — `suspend_driver` emits `driver_suspended` as
+/// `shared_types::DriverSuspendedEvent { driver, admin }`.
+/// Deterministic inputs: a freshly registered driver suspended by the admin.
+#[test]
+fn fixture_driver_suspended_event_xdr() {
+    let (env, admin, client, _, _) = setup();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+
+    client.suspend_driver(&admin, &driver);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "driver_suspended"));
+    let decoded: DriverSuspendedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.admin, admin);
+
+    print_event_fixture_xdr(&env, "driver_suspended.json");
+}
+
+/// Issue #970 — `decrease_reputation` emits `reputation_decreased` as
+/// `shared_types::ReputationDecreasedEvent { driver, points, applied_delta,
+/// previous_score, new_score }`.
+/// Deterministic inputs: a freshly registered driver (starting score 50),
+/// points=10 → applied_delta=-10, previous_score=50, new_score=40.
+#[test]
+fn fixture_reputation_decreased_event_xdr() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 50);
+
+    client.decrease_reputation(&dispute_contract, &driver, &10u32);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 40);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "reputation_decreased"));
+    let decoded: ReputationDecreasedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.points, 10);
+    assert_eq!(decoded.applied_delta, -10);
+    assert_eq!(decoded.previous_score, 50);
+    assert_eq!(decoded.new_score, 40);
+
+    print_event_fixture_xdr(&env, "reputation_decreased.json");
+}
+
+/// Issue #971 — `award_reputation` emits `reputation_awarded` as
+/// `shared_types::ReputationAwardedEvent { driver, points, applied_delta,
+/// previous_score, new_score }`.
+/// Deterministic inputs: a freshly registered driver (starting score 50),
+/// points=10 → applied_delta=10, previous_score=50, new_score=60.
+#[test]
+fn fixture_reputation_awarded_event_xdr() {
+    let (env, _, client, _, dispute_contract) = setup_wired();
+    let driver = Address::generate(&env);
+    client.register_driver(&driver);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 50);
+
+    client.award_reputation(&dispute_contract, &driver, &10u32);
+    assert_eq!(client.get_driver_profile(&driver).reputation_score, 60);
+
+    let (topics, data) = last_event(&env);
+    assert_eq!(topics.len(), 1);
+    let topic0: Symbol = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+    assert_eq!(topic0, Symbol::new(&env, "reputation_awarded"));
+    let decoded: ReputationAwardedEvent = data.try_into_val(&env).unwrap();
+    assert_eq!(decoded.driver, driver);
+    assert_eq!(decoded.points, 10);
+    assert_eq!(decoded.applied_delta, 10);
+    assert_eq!(decoded.previous_score, 50);
+    assert_eq!(decoded.new_score, 60);
+
+    print_event_fixture_xdr(&env, "reputation_awarded.json");
+}

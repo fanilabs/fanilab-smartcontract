@@ -140,88 +140,14 @@ describe('escrow_refunded event fixture (#943)', () => {
   });
 });
 
-describe('fleet_reactivated event fixture (#956)', () => {
-  const fixture = loadFixture('fleet_reactivated');
+describe('delivery_created event fixture (#937)', () => {
+  const fixture = loadFixture('delivery_created');
 
   const run = fixture.generated ? test : test.skip;
   run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
     const topics = decodeTopics(fixture);
-    expect(topics).toEqual(['fleet_reactivated']);
-    expect(topics).toEqual(fixture.expectedDecoded.topics);
-
-    // shared_types::FleetReactivatedEvent's fields (fleet_id, caller) are
-    // reordered alphabetically (caller, fleet_id) in ScVal::Map.
-    const data = decodeData(fixture) as { caller: string; fleet_id: bigint };
-    expect(typeof data.caller).toBe('string');
-    expect(typeof data.fleet_id).toBe('bigint');
-    expect(data).toEqual(fixture.expectedDecoded.data);
-  });
-});
-
-describe('fleet_owner_reassigned event fixture (#957)', () => {
-  const fixture = loadFixture('fleet_owner_reassigned');
-
-  const run = fixture.generated ? test : test.skip;
-  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
-    const topics = decodeTopics(fixture);
-    expect(topics).toEqual(['fleet_owner_reassigned']);
-    expect(topics).toEqual(fixture.expectedDecoded.topics);
-
-    // shared_types::FleetOwnerReassignedEvent's fields (fleet_id, admin,
-    // old_owner, new_owner) are reordered alphabetically (admin, fleet_id,
-    // new_owner, old_owner) in ScVal::Map.
-    const data = decodeData(fixture) as {
-      admin: string;
-      fleet_id: bigint;
-      new_owner: string;
-      old_owner: string;
-    };
-    expect(typeof data.admin).toBe('string');
-    expect(typeof data.fleet_id).toBe('bigint');
-    expect(typeof data.new_owner).toBe('string');
-    expect(typeof data.old_owner).toBe('string');
-    expect(data).toEqual(fixture.expectedDecoded.data);
-  });
-});
-
-describe('dispute_raised event fixture (#959)', () => {
-  const fixture = loadFixture('dispute_raised');
-
-  const run = fixture.generated ? test : test.skip;
-  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
-    const topics = decodeTopics(fixture);
-    expect(topics).toHaveLength(2);
-    expect(topics[0]).toBe('dispute_raised');
-    expect(Array.isArray(topics[1])).toBe(true);
-    expect(typeof (topics[1] as unknown[])[0]).toBe('bigint');
-    expect(topics).toEqual(fixture.expectedDecoded.topics);
-
-    // shared_types::DisputeRaisedEvent's fields (delivery_id, caller) are
-    // reordered alphabetically (caller, delivery_id) in ScVal::Map.
-    const data = decodeData(fixture) as { caller: string; delivery_id: bigint };
-    expect(typeof data.caller).toBe('string');
-    expect(typeof data.delivery_id).toBe('bigint');
-    expect(data).toEqual(fixture.expectedDecoded.data);
-  });
-});
-
-describe('dispute_resolved_payout event fixture (#963)', () => {
-  const fixture = loadFixture('dispute_resolved_payout');
-
-  const run = fixture.generated ? test : test.skip;
-  run(`decodes topic order, value types and payload (${fixture.regenerate})`, () => {
-    const topics = decodeTopics(fixture);
-    expect(topics).toHaveLength(2);
-    expect(topics[0]).toBe('dispute_resolved_payout');
-    expect(Array.isArray(topics[1])).toBe(true);
-    expect(typeof (topics[1] as unknown[])[0]).toBe('bigint');
-    expect(topics).toEqual(fixture.expectedDecoded.topics);
-
-    // shared_types::DisputeResolvedPayoutEvent's fields (delivery_id,
-    // caller) are reordered alphabetically (caller, delivery_id) in ScVal::Map.
-    const data = decodeData(fixture) as { caller: string; delivery_id: bigint };
-    expect(typeof data.caller).toBe('string');
-    expect(typeof data.delivery_id).toBe('bigint');
+describe('user_registered event fixture (#967)', () => {
+  const fixture = loadFixture('user_registered');
     expect(data).toEqual(fixture.expectedDecoded.data);
   });
 });

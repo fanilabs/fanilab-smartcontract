@@ -450,3 +450,15 @@ Built with ❤️ by the FaniLab Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-962 -->
 - #962: SDK: Provide a serialized dispute_resolved_split event compatibility fixture
+
+<!-- handsoff-issue-951 -->
+- #951: SDK: Provide a serialized driver_invited event compatibility fixture
+
+<!-- handsoff-issue-954 -->
+- #954: SDK: Provide a serialized payout_routing_fallback event compatibility fixture
+
+<!-- handsoff-issue-966 -->
+- #966: SDK: Provide a serialized driver_reinstated event compatibility fixture
+
+<!-- handsoff-issue-972 -->
+- #972: SDK: Provide a serialized authorized_contract_updated event compatibility fixture

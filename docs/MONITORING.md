@@ -50,6 +50,30 @@ of them sign a transaction or mutate state.
 
 # The timelocked delivery-contract change pending in dispute_resolution_contract (Issue #981)
 ./scripts/inspection/dispute-resolution-get-pending-delivery-contract.sh <network> <dispute-contract-address>
+
+# The protocol version stored in escrow_contract (Issue #986)
+./scripts/inspection/escrow-get-protocol-version.sh <network> <escrow-contract-address> [--json]
+
+# The configured identity_reputation_contract address in fleet_management_contract (Issue #989)
+./scripts/inspection/fleet-get-identity-contract.sh <network> <fleet-contract-address> [--json]
+
+# The timelocked escrow-contract change pending in fleet_management_contract (Issue #990)
+./scripts/inspection/fleet-get-pending-escrow-contract.sh <network> <fleet-contract-address> [--json]
+
+# The configured escrow_contract address in fleet_management_contract (Issue #991)
+./scripts/inspection/fleet-get-escrow-contract.sh <network> <fleet-contract-address> [--json]
+```
+
+Representative output (pass `--json` for machine-readable JSON):
+
+```text
+$ ./scripts/inspection/escrow-get-protocol-version.sh testnet CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE
+network:          testnet
+contract:         CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE
+protocol_version: 1
+
+$ ./scripts/inspection/fleet-get-identity-contract.sh testnet CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE --json
+{"network":"testnet","contract":"CCJ3QHXLFNUDQ5CYSSKZFP2DWOPJXJ4V6D24SBQYUJIBSDTFTQBBKFDE","function":"get_identity_contract","identity_contract":"CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"}
 ```
 
 ### Stellar Horizon API
